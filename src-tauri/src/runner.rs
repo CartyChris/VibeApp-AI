@@ -7,7 +7,7 @@
 
 use crate::agent;
 use crate::providers::{self, ChatMessage, ChatOptions, Chunk, ProviderError, TokenUsage};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Default)]
@@ -15,6 +15,8 @@ pub struct Driven {
     /// The final reply. Retrieval rounds are not part of it.
     pub text: String,
     pub usage: TokenUsage,
+    /// USD across every request it took.
+    pub cost: f64,
     pub continuations: u32,
     pub retrievals: u32,
     /// Set if a request failed. `text` still holds whatever arrived before it.
@@ -63,9 +65,11 @@ pub async fn drive(
                 return out;
             }
             Ok(st) => {
-                out.usage.prompt_tokens += st.usage.prompt_tokens;
-                out.usage.completion_tokens += st.usage.completion_tokens;
-                out.usage.cached_tokens += st.usage.cached_tokens;
+                out.usage.add(&st.usage);
+                out.cost += st.cost;
+                if cancel.load(Ordering::Relaxed) {
+                    return out;
+                }
 
                 let needs_more = st.truncated() || agent::has_open_block(&out.text);
                 if needs_more && out.continuations < agent::MAX_CONTINUATIONS {
@@ -175,6 +179,68 @@ mod tests {
         let http = reqwest::Client::new();
         let cancel = Arc::new(AtomicBool::new(false));
         drive(&http, "", &user("go"), &opts(port), cancel, read, |_| {}).await
+    }
+
+    fn http(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+    }
+
+    #[tokio::test]
+    async fn ollama_is_given_a_window_and_its_thinking_stays_out_of_the_reply() {
+        let (port, seen) = mock(vec![
+            http(r#"{"models":[]}"#),
+            http(r#"{"models":[{"name":"m","size":1000}]}"#),
+            http(r#"{"model_info":{"llama.context_length":4096}}"#),
+            http(concat!(
+                "{\"message\":{\"content\":\"<think>hm\"}}\n",
+                "{\"message\":{\"content\":\"</think>ok \u{e9}\"}}\n",
+                // No newline after the last line, as some servers do.
+                "{\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":7,\"eval_count\":3}")),
+        ]).await;
+        let o = ChatOptions {
+            model: format!("local/mock-{port}/m"), route: format!("local:mock-{port}"),
+            temperature: 0.9, system: "sys".into(), ..Default::default()
+        };
+        let d = drive(&reqwest::Client::new(), "", &user("go"), &o, Arc::new(AtomicBool::new(false)), no_read, |_| {}).await;
+        assert!(d.error.is_none(), "{:?}", d.error);
+        assert_eq!(d.text, "ok \u{e9}");
+        assert_eq!((d.usage.prompt_tokens, d.usage.completion_tokens, d.cost), (7, 3, 0.0));
+        let sent: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[3]).unwrap();
+        assert_eq!(sent["options"]["num_ctx"], 4096, "{sent}");
+        assert_eq!(sent["model"], "m");
+        assert!(sent["options"]["temperature"].as_f64().unwrap() <= 0.31, "small models need a low one");
+        assert!(sent["options"]["num_predict"].as_u64().unwrap() > 0, "never open-ended");
+    }
+
+    #[tokio::test]
+    async fn stop_works_while_waiting_for_a_server_that_never_answers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                held.push(sock);
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            flag.store(true, Ordering::Relaxed);
+        });
+        let began = std::time::Instant::now();
+        let d = drive(&reqwest::Client::new(), "", &user("go"), &opts(port), cancel, no_read, |_| {}).await;
+        assert!(began.elapsed().as_secs() < 3, "took {:?}", began.elapsed());
+        assert!(d.error.is_none() && d.text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_local_server_that_is_off_fails_at_once_and_says_what_to_do() {
+        let o = ChatOptions { model: "local/mock-1/m".into(), route: "local:mock-1".into(), ..Default::default() };
+        let began = std::time::Instant::now();
+        let d = drive(&reqwest::Client::new(), "", &user("go"), &o, Arc::new(AtomicBool::new(false)), no_read, |_| {}).await;
+        assert!(began.elapsed().as_secs() < 5);
+        assert!(d.error.unwrap().to_string().contains("Start the server"));
     }
 
     #[tokio::test]

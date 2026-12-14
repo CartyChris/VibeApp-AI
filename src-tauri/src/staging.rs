@@ -201,21 +201,9 @@ pub fn stage_over(pid: &str, ops: &[FileOp], label: &str, prior: Option<&ChangeS
                 let before = current(&pending, path);
                 let (after, error) = match &before {
                     None => (None, format!("{path} does not exist")),
-                    Some(body) => match body.matches(find.as_str()).count() {
-                        0 => (
-                            None,
-                            "the text to replace was not found. Quote it exactly as it \
-                             appears, including whitespace."
-                                .to_string(),
-                        ),
-                        1 => (Some(body.replacen(find, to, 1)), String::new()),
-                        n => (
-                            None,
-                            format!(
-                                "that text appears {n} times — the edit is ambiguous. \
-                                 Include a few more surrounding lines so the anchor is unique."
-                            ),
-                        ),
+                    Some(body) => match project::replace_once(body, find, to) {
+                        Ok(a) => (Some(a), String::new()),
+                        Err(e) => (None, e),
                     },
                 };
                 let (added, removed) = match (&before, &after) {

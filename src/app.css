@@ -1325,3 +1325,78 @@ table.grid tr:hover td { background: var(--hover); }
 .plat.no span { color: var(--err); }
 
 .engine-tool .pill { margin-left: 6px; }
+
+/* Runs */
+.card.flagged { border-color: color-mix(in srgb, var(--warn) 55%, var(--line) 45%); }
+.span-row { padding: 3px 0; border-top: 1px solid var(--line-soft); }
+.span-row summary { cursor: pointer; display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.span-text { white-space: pre-wrap; max-height: 260px; overflow: auto; margin: 6px 0; padding: 8px; background: var(--panel); border-radius: 6px; }
+
+/* ----------------------------- backdrops ---------------------------------- */
+#backdrop { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; }
+/* The root keeps --bg; the body must not paint over the scene. */
+body.has-backdrop { background: transparent; }
+#backdrop canvas { width: 100%; height: 100%; display: block; }
+body.has-backdrop #chatPane { background: color-mix(in srgb, var(--bg) 80%, transparent); }
+body.has-backdrop #workPane { background: color-mix(in srgb, var(--bg-2) 70%, transparent); }
+body.has-backdrop #rail { background: color-mix(in srgb, var(--rail-bg) 74%, transparent); }
+body.has-backdrop .panel-head { background: color-mix(in srgb, var(--head-bg) 72%, transparent); }
+
+.bd-aurora {
+  background:
+    radial-gradient(40% 50% at 20% 30%, color-mix(in srgb, var(--accent) 45%, transparent), transparent 70%),
+    radial-gradient(45% 55% at 80% 20%, color-mix(in srgb, var(--accent-2) 38%, transparent), transparent 70%),
+    radial-gradient(50% 50% at 60% 85%, color-mix(in srgb, var(--accent-3) 30%, transparent), transparent 70%),
+    var(--bg);
+  background-size: 160% 160%;
+  filter: blur(30px) saturate(1.2);
+  animation: bd-drift 28s ease-in-out infinite alternate;
+}
+@keyframes bd-drift { from { background-position: 0% 0%; } to { background-position: 100% 100%; } }
+
+.bd-grid { background: linear-gradient(to bottom, var(--bg) 0%, color-mix(in srgb, var(--accent-2) 22%, var(--bg)) 55%, var(--bg) 100%); }
+.bd-grid::after {
+  content: ''; position: absolute; left: -50%; right: -50%; top: 55%; height: 90%;
+  background-image:
+    linear-gradient(color-mix(in srgb, var(--accent) 55%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in srgb, var(--accent) 55%, transparent) 1px, transparent 1px);
+  background-size: 56px 56px;
+  transform: perspective(420px) rotateX(62deg);
+  transform-origin: top;
+  mask-image: linear-gradient(to bottom, transparent, #000 35%);
+  animation: bd-roll 3.2s linear infinite;
+}
+@keyframes bd-roll { from { background-position: 0 0; } to { background-position: 0 56px; } }
+#backdrop.still, #backdrop.still::after, body.no-motion #backdrop, body.no-motion #backdrop::after { animation: none !important; }
+
+/* ------------------------------ surfaces ---------------------------------- */
+body.surface-glass .card, body.surface-glass .stat, body.surface-glass .msg,
+body.surface-glass #chatPane, body.surface-glass #rail, body.surface-glass .panel-head {
+  background: color-mix(in srgb, var(--panel) 52%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4);
+  border-color: color-mix(in srgb, var(--ink) 12%, transparent);
+}
+body.surface-glass .card, body.surface-glass .stat { box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 10%, transparent), 0 10px 30px -14px rgba(0,0,0,.6); }
+body.surface-glass #workPane { background: color-mix(in srgb, var(--bg-2) 35%, transparent); }
+
+body.surface-neon .card, body.surface-neon .stat {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 25%, transparent), 0 0 22px -6px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+body.surface-neon .btn.primary { box-shadow: 0 0 18px -2px color-mix(in srgb, var(--accent) 80%, transparent); }
+body.surface-neon .panel-title, body.surface-neon .stat .sv { text-shadow: 0 0 12px color-mix(in srgb, var(--accent) 70%, transparent); }
+body.surface-neon .rail-btn.active { box-shadow: 0 0 14px -2px var(--accent); }
+
+body.surface-soft { --radius-scale: 1.6; }
+body.surface-soft .card, body.surface-soft .stat {
+  border-color: transparent;
+  box-shadow: 0 12px 32px -14px rgba(0,0,0,.55), 0 2px 6px -2px rgba(0,0,0,.25);
+}
+body.surface-soft .btn { border-color: transparent; }
+
+body.surface-brutal { --radius-scale: 0; }
+body.surface-brutal .card, body.surface-brutal .stat, body.surface-brutal .btn, body.surface-brutal .field {
+  border: 2px solid var(--ink); box-shadow: 4px 4px 0 var(--ink);
+}
+body.surface-brutal .btn:active { transform: translate(2px, 2px); box-shadow: 2px 2px 0 var(--ink); }
+body.surface-brutal .panel-title { text-transform: uppercase; letter-spacing: .6px; font-weight: 800; }

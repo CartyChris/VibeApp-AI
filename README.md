@@ -10,7 +10,7 @@ A native macOS studio for building iPhone, iPad, Android, web, desktop and **3D*
 ![Rust](https://img.shields.io/badge/core-Rust-orange?logo=rust)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri)
 ![No bundler](https://img.shields.io/badge/frontend-plain%20ES%20modules-yellow?logo=javascript)
-![Tests](https://img.shields.io/badge/tests-641%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-681%20passing-brightgreen)
 ![Windows](https://img.shields.io/badge/Windows-preview%20build-0078D6?logo=windows)
 ![MCP](https://img.shields.io/badge/MCP-client-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
@@ -40,6 +40,10 @@ A native macOS studio for building iPhone, iPad, Android, web, desktop and **3D*
 | **Safe edits** | Apply changes live, review them first, or try them in a sandboxed copy. Undo, redo and rewind work on every turn, and a crash journal means a long reply is never lost. |
 | **Audit** | Checks accessibility, credentials, offline use, performance, localisation, ship-readiness, and phone and tablet readiness, with a one-click fix for each finding. |
 | **Swarms and Arena** | Several models work blind to each other's identity, with gates between stages. Or send one prompt to several models and keep the best result. |
+| **Goals** | Turn one request into a checklist of goals a person could check. The app works through them one at a time and decides itself whether each one passed — from the preview's errors and a second model's review, never from the builder's say-so — keeping a safe point after each pass and backing out of dead ends. |
+| **Runs and spend** | Every model and tool call as a tree, with warnings when a run goes in circles, cached and thinking tokens, the real cost per finished build, and a hard budget that stops paid calls before they are sent. |
+| **Local models, done properly** | A context window sized to the model and your Mac's memory (so instructions are never silently cut), low temperature, one request at a time, models too big for your RAM refused, and Unload in one click. |
+| **Themes** | 29 palettes, every colour editable, and five surface styles (glass, neon, soft, brutalist, flat) over animated backgrounds: aurora, retro grid, a 3D starfield and WebGL shader scenes. |
 | **Export** | Xcode project, PWA, Electron, Android, and iOS Simulator runs. Engine projects build WebGL, iOS and Android through the engine. |
 
 ## Gallery
@@ -51,7 +55,7 @@ A native macOS studio for building iPhone, iPad, Android, web, desktop and **3D*
 </tr>
 <tr>
 <td><img src="docs/screenshots/tools.png" alt="A model asks to run decompile_function on the REA reverse-engineering server; the user can allow once, always, trust or deny"><br><b>Tools</b>: every MCP call waits for your approval unless you've trusted that tool or server.</td>
-<td><img src="docs/screenshots/themes.png" alt="Appearance panel with 24 themes including Synthwave, Tokyo Night, Catppuccin, Gruvbox and a plug-in theme"><br><b>Themes</b>: 23 built-in themes, plus any a plug-in adds. Every colour is editable.</td>
+<td><img src="docs/screenshots/themes.png" alt="Appearance panel with 24 themes including Synthwave, Tokyo Night, Catppuccin, Gruvbox and a plug-in theme"><br><b>Themes</b>: 29 built-in palettes, five surface styles and animated backgrounds, plus any theme a plug-in adds. Every colour is editable.</td>
 </tr>
 <tr>
 <td><img src="docs/screenshots/plugins.png" alt="Plug-ins panel with a VibeApp plug-in and a Claude Code format plug-in"><br><b>Plug-ins</b>: make your own from a template, or install from GitHub or a folder.</td>

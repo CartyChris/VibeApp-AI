@@ -54,7 +54,50 @@ pub struct TokenUsage {
     /// otherwise a well-cached session looks identical to an expensive one.
     #[serde(default)]
     pub cached_tokens: u64,
+    /// Prompt tokens written to the cache, billed at a premium on Anthropic.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    /// Output tokens spent thinking. Billed as output, but not part of the answer.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    /// What the provider says this call cost, when it says. Beats any estimate.
+    #[serde(default)]
+    pub cost: Option<f64>,
 }
+
+impl TokenUsage {
+    /// Another call's usage, on top of this one's.
+    pub fn add(&mut self, u: &TokenUsage) {
+        self.prompt_tokens += u.prompt_tokens;
+        self.completion_tokens += u.completion_tokens;
+        self.cached_tokens += u.cached_tokens;
+        self.cache_write_tokens += u.cache_write_tokens;
+        self.reasoning_tokens += u.reasoning_tokens;
+    }
+
+    /// Later frames refine earlier ones; a zero never erases a real number.
+    fn absorb(&mut self, u: &TokenUsage) {
+        for (have, got) in [
+            (&mut self.prompt_tokens, u.prompt_tokens),
+            (&mut self.completion_tokens, u.completion_tokens),
+            (&mut self.cached_tokens, u.cached_tokens),
+            (&mut self.cache_write_tokens, u.cache_write_tokens),
+            (&mut self.reasoning_tokens, u.reasoning_tokens),
+        ] {
+            if got > 0 {
+                *have = got;
+            }
+        }
+        if u.cost.is_some() {
+            self.cost = u.cost;
+        }
+    }
+}
+
+/// Divides a system prompt into the part that is the same every turn and the
+/// part that changes with the project. Providers cache an exact prefix, so one
+/// edited line before this point would throw the whole cache away.
+pub const CACHE_SPLIT: &str = "\n\n# This project, as it is now\n\n";
 
 /// Anthropic refuses a `cache_control` marker on a block below its minimum
 /// cacheable size, and caching something small would not pay for itself
@@ -87,6 +130,8 @@ pub struct StreamStats {
     pub attempts: u32,
     /// Characters of visible text emitted. Used to decide retry vs continue.
     pub emitted: usize,
+    /// USD for this call: the provider's own figure, else priced from the catalog.
+    pub cost: f64,
 }
 
 impl StreamStats {
@@ -128,6 +173,11 @@ impl ProviderError {
     /// request, so handing the half-finished reply to another model is the
     /// right move. A malformed request would fail identically everywhere.
     pub fn should_handoff(&self) -> bool {
+        // Our own spending limit is the user's decision, not a provider
+        // running dry; moving to another paid model would defeat it.
+        if self.message.starts_with(crate::spend::LIMIT_REACHED) {
+            return false;
+        }
         if matches!(self.status, Some(402) | Some(429) | Some(413)) {
             return true;
         }
@@ -192,6 +242,10 @@ pub fn resolve_base(route: &str) -> String {
     if let Some(port) = route.strip_prefix("mock:") {
         return format!("http://127.0.0.1:{port}/v1");
     }
+    #[cfg(test)]
+    if let Some(port) = route.strip_prefix("local:mock-") {
+        return format!("http://127.0.0.1:{port}/v1");
+    }
     if let Some(rt) = route.strip_prefix("local:") {
         if let Some(r) = crate::local::runtime(rt) {
             return r.base_url;
@@ -226,15 +280,17 @@ pub fn base_url(route: &str) -> &'static str {
 
 /// Strip the `vendor/` prefix for providers that expect a bare model name.
 pub fn wire_model(route: &str, model: &str) -> String {
+    // Before the local check: a custom server on localhost is both, and its
+    // models carry the endpoint's prefix rather than `local/<runtime>/`.
+    if route.starts_with("custom:") {
+        return crate::endpoints::wire_model(route, model);
+    }
     // A local model's real name is the last segment: `local/ollama/qwen3:8b`
     // is served as `qwen3:8b`.
     if is_local(route) {
         return crate::local::split_id(model)
             .map(|(_, m)| m)
             .unwrap_or_else(|| model.to_string());
-    }
-    if route.starts_with("custom:") {
-        return crate::endpoints::wire_model(route, model);
     }
     match route {
         "openrouter" => model.to_string(),
@@ -263,31 +319,77 @@ fn openai_content(m: &ChatMessage) -> Value {
     json!(parts)
 }
 
+/// An OpenAI model that thinks first. These take `max_completion_tokens` and
+/// `reasoning_effort`, and refuse `max_tokens` and any non-default temperature.
+fn openai_reasoner(model: &str) -> bool {
+    let m = model.rsplit('/').next().unwrap_or(model).to_lowercase();
+    if m.contains("chat") {
+        return false;
+    }
+    if let Some(rest) = m.strip_prefix("gpt-") {
+        let major: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return major.parse::<u32>().is_ok_and(|n| n >= 5);
+    }
+    let mut c = m.chars();
+    c.next() == Some('o') && c.next().is_some_and(|d| d.is_ascii_digit())
+}
+
+/// The system prompt, marked for caching where the provider needs to be told.
+///
+/// Two breakpoints: one after the part that never changes between turns, and
+/// one at the end so the rounds inside a single turn reuse the project too.
+fn system_blocks(system: &str) -> Value {
+    if !cacheable(system) {
+        return json!(system);
+    }
+    let mark = |t: &str| json!({"type": "text", "text": t, "cache_control": {"type": "ephemeral"}});
+    match system.find(CACHE_SPLIT) {
+        Some(i) if cacheable(&system[..i]) => json!([mark(&system[..i]), mark(&system[i..])]),
+        _ => json!([mark(system)]),
+    }
+}
+
 fn build_openai_body(msgs: &[ChatMessage], o: &ChatOptions, stream: bool) -> Value {
+    let model = wire_model(&o.route, &o.model);
     let mut arr: Vec<Value> = Vec::with_capacity(msgs.len() + 1);
     if !o.system.trim().is_empty() {
-        arr.push(json!({"role": "system", "content": o.system}));
+        // OpenRouter forwards Anthropic's cache markers; without them a Claude
+        // turn re-buys the entire prompt every time. Others cache on their own.
+        let sys = if o.route == "openrouter" && model.contains("claude") {
+            system_blocks(&o.system)
+        } else {
+            json!(o.system)
+        };
+        arr.push(json!({"role": "system", "content": sys}));
     }
     for m in msgs {
         arr.push(json!({"role": m.role, "content": openai_content(m)}));
     }
-    let mut body = json!({
-        "model": wire_model(&o.route, &o.model),
-        "messages": arr,
-        "stream": stream,
-        "temperature": o.temperature,
-    });
+    let mut body = json!({ "model": model, "messages": arr, "stream": stream });
+    let reasoner = o.route == "openai" && openai_reasoner(&model);
+    if !reasoner {
+        body["temperature"] = json!(o.temperature);
+    }
     // Omitted entirely when 0, so the provider applies its own maximum rather
     // than us imposing an invented cutoff.
     if o.max_tokens > 0 {
-        body["max_tokens"] = json!(o.max_tokens);
+        body[if reasoner { "max_completion_tokens" } else { "max_tokens" }] = json!(o.max_tokens);
     }
     if stream {
         body["stream_options"] = json!({"include_usage": true});
     }
     if let Some(e) = effort_value(&o.reasoning_effort) {
-        // OpenRouter's unified reasoning knob; harmlessly ignored elsewhere.
-        body["reasoning"] = json!({"effort": e});
+        // Only where it is understood: OpenAI and Groq refuse a request that
+        // carries a parameter they do not know.
+        if o.route == "openrouter" {
+            body["reasoning"] = json!({"effort": e});
+        } else if reasoner {
+            body["reasoning_effort"] = json!(e);
+        }
+    }
+    if o.route == "openrouter" {
+        // Asks for the real charge, so a router's price is not a guess.
+        body["usage"] = json!({"include": true});
     }
     body
 }
@@ -312,58 +414,265 @@ fn auth_headers(
     }
 }
 
-/// Pull `data:` lines out of an SSE byte stream, invoking `on_event` per frame.
+/// A request error without its URL. Some providers take the key as a query
+/// parameter, and an error that prints the URL would print the key.
+fn net_err(what: &str, e: reqwest::Error) -> ProviderError {
+    ProviderError::transport(format!("{what}: {}", e.without_url()))
+}
+
+/// Complete lines out of a byte stream.
 ///
-/// A provider that accepts the connection and then goes quiet would otherwise
-/// hang the turn forever, so each chunk is raced against a stall timeout.
+/// Works on bytes, not text: a network chunk can end halfway through an emoji
+/// or an accented letter, and decoding each chunk alone turned both halves into
+/// "\u{fffd}" inside the user's files. A newline byte never occurs inside a
+/// multi-byte character, so a whole line always decodes.
+#[derive(Default)]
+struct LineBuf(Vec<u8>);
+
+impl LineBuf {
+    fn push(&mut self, bytes: &[u8]) -> Vec<String> {
+        self.0.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        while let Some(i) = self.0.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.0.drain(..=i).collect();
+            out.push(String::from_utf8_lossy(&line).trim().to_string());
+        }
+        out
+    }
+    /// Whatever is left when the stream ends. Some servers never send the last
+    /// newline, and the last line is the one with the finish reason in it.
+    fn rest(&mut self) -> String {
+        let line = std::mem::take(&mut self.0);
+        String::from_utf8_lossy(&line).trim().to_string()
+    }
+}
+
+enum Waited<T> {
+    Done(T),
+    Cancelled,
+    TimedOut,
+}
+
+/// Wait for something, but notice Stop within a moment and give up at `limit`.
+async fn wait_for<T>(
+    fut: impl std::future::Future<Output = T>,
+    cancel: &Arc<AtomicBool>,
+    limit: std::time::Duration,
+    mut tick: impl FnMut(u64),
+) -> Waited<T> {
+    tokio::pin!(fut);
+    let start = std::time::Instant::now();
+    let mut said = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Waited::Cancelled;
+        }
+        if let Ok(v) = tokio::time::timeout(std::time::Duration::from_millis(150), &mut fut).await {
+            return Waited::Done(v);
+        }
+        if start.elapsed() >= limit {
+            return Waited::TimedOut;
+        }
+        let secs = start.elapsed().as_secs();
+        if secs >= said + 5 {
+            said = secs;
+            tick(secs);
+        }
+    }
+}
+
+/// How long a silent provider is given: before its first byte, and after.
+///
+/// A laptop can take minutes to read a long prompt before it writes a word.
+/// Treating that as a dead connection restarted the read from zero, forever.
+fn patience(route: &str) -> (std::time::Duration, std::time::Duration) {
+    let (first, then) = if is_local(route) { (1_200, 300) } else { (STALL_SECS, STALL_SECS) };
+    (std::time::Duration::from_secs(first), std::time::Duration::from_secs(then))
+}
+
+fn waiting_note(route: &str, secs: u64) -> Option<String> {
+    (is_local(route) && secs >= 5).then(|| format!("Your Mac is reading the prompt… {secs}s"))
+}
+
+/// Send, noticing Stop. `Ok(None)` means it was cancelled.
+async fn send_watched(
+    req: reqwest::RequestBuilder,
+    route: &str,
+    who: &str,
+    cancel: &Arc<AtomicBool>,
+    sink: &mut (impl FnMut(Chunk) + ?Sized),
+) -> std::result::Result<Option<reqwest::Response>, ProviderError> {
+    let sent = wait_for(req.send(), cancel, patience(route).0, |secs| {
+        if let Some(t) = waiting_note(route, secs) {
+            sink(Chunk::Status(t));
+        }
+    })
+    .await;
+    match sent {
+        Waited::Cancelled => Ok(None),
+        Waited::TimedOut => Err(ProviderError::transport(format!("{who} did not answer."))),
+        Waited::Done(Ok(r)) if r.status().is_success() => Ok(Some(r)),
+        Waited::Done(Ok(r)) => Err(http_error(r).await),
+        Waited::Done(Err(e)) if is_local(route) && e.is_connect() => Err(ProviderError {
+            status: None, retry_after: None, transport: false,
+            message: crate::local::not_running(route),
+        }),
+        Waited::Done(Err(e)) => Err(net_err(&format!("Could not reach {who}"), e)),
+    }
+}
+
+/// Feed every line of a response to `on_line`. A `Waiting` event reports a
+/// server that has accepted the request but not started answering.
+enum Line<'a> {
+    Text(&'a str),
+    Waiting(u64),
+}
+
+async fn read_lines<F>(
+    resp: reqwest::Response,
+    route: &str,
+    cancel: &Arc<AtomicBool>,
+    mut on_line: F,
+) -> std::result::Result<(), ProviderError>
+where
+    F: FnMut(Line) -> std::result::Result<(), ProviderError>,
+{
+    let mut stream = resp.bytes_stream();
+    let mut buf = LineBuf::default();
+    let (first, then) = patience(route);
+    let mut limit = first;
+    loop {
+        let got = wait_for(stream.next(), cancel, limit, |s| {
+            let _ = on_line(Line::Waiting(s));
+        })
+        .await;
+        let bytes = match got {
+            Waited::Cancelled => return Ok(()),
+            Waited::TimedOut => {
+                return Err(ProviderError::transport(format!(
+                    "The model sent nothing for {}s — connection stalled.",
+                    limit.as_secs()
+                )))
+            }
+            Waited::Done(None) => break,
+            Waited::Done(Some(r)) => r.map_err(|e| net_err("Connection dropped", e))?,
+        };
+        limit = then;
+        for line in buf.push(&bytes) {
+            on_line(Line::Text(&line))?;
+        }
+    }
+    let last = buf.rest();
+    if !last.is_empty() {
+        on_line(Line::Text(&last))?;
+    }
+    Ok(())
+}
+
+/// The `data:` payloads of an SSE stream.
 async fn read_sse<F>(
     resp: reqwest::Response,
+    route: &str,
     cancel: &Arc<AtomicBool>,
     mut on_event: F,
 ) -> std::result::Result<(), ProviderError>
 where
-    F: FnMut(&str) -> std::result::Result<(), ProviderError>,
+    F: FnMut(Line) -> std::result::Result<(), ProviderError>,
 {
-    let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(());
+    read_lines(resp, route, cancel, |l| match l {
+        Line::Waiting(s) => on_event(Line::Waiting(s)),
+        Line::Text(t) => match t.strip_prefix("data:").map(str::trim) {
+            Some(p) if !p.is_empty() && p != "[DONE]" => on_event(Line::Text(p)),
+            _ => Ok(()),
+        },
+    })
+    .await
+}
+
+/// Takes a model's `<think>…</think>` out of its reply.
+///
+/// Local reasoning models write their thinking into the answer itself, where it
+/// would be parsed for file edits and saved. Only at the very start of a reply:
+/// anywhere later, `<think>` is something the user's own app contains.
+#[derive(Default)]
+pub struct ThinkSplitter {
+    state: ThinkState,
+    hold: String,
+}
+
+#[derive(Default, PartialEq, Clone, Copy)]
+enum ThinkState {
+    #[default]
+    Start,
+    Inside,
+    /// Thinking is over; blank lines before the reply are part of neither.
+    After,
+    Passing,
+}
+
+impl ThinkSplitter {
+    /// `(is_thinking, text)` pieces, in order.
+    pub fn push(&mut self, t: &str) -> Vec<(bool, String)> {
+        if self.state == ThinkState::Passing {
+            return vec![(false, t.to_string())];
         }
-        let next = match tokio::time::timeout(
-            std::time::Duration::from_secs(STALL_SECS),
-            stream.next(),
-        )
-        .await
-        {
-            Ok(Some(n)) => n,
-            Ok(None) => break,
-            Err(_) => {
-                return Err(ProviderError::transport(format!(
-                    "The model sent nothing for {STALL_SECS}s — connection stalled."
-                )))
+        if self.state == ThinkState::After {
+            let t = t.trim_start();
+            if t.is_empty() {
+                return Vec::new();
             }
-        };
-        let bytes = next.map_err(|e| ProviderError::transport(format!("Connection dropped: {e}")))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        // Frames are separated by a blank line; process every complete one.
-        while let Some(idx) = buf.find("\n\n").or_else(|| buf.find("\r\n\r\n")) {
-            let (frame, rest) = buf.split_at(idx);
-            let frame = frame.to_string();
-            buf = rest.trim_start_matches(['\r', '\n']).to_string();
-            for line in frame.lines() {
-                let line = line.trim();
-                if let Some(payload) = line.strip_prefix("data:") {
-                    let payload = payload.trim();
-                    if payload.is_empty() || payload == "[DONE]" {
-                        continue;
-                    }
-                    on_event(payload)?;
+            self.state = ThinkState::Passing;
+            return vec![(false, t.to_string())];
+        }
+        self.hold.push_str(t);
+        let mut out = Vec::new();
+        if self.state == ThinkState::Start {
+            let body = self.hold.trim_start();
+            let Some(tag) = ["<think>", "<thinking>"].iter().find(|x| body.starts_with(**x)) else {
+                // Could still become a tag once more arrives.
+                if body.is_empty() || "<thinking>".starts_with(body) {
+                    return out;
                 }
-            }
+                self.state = ThinkState::Passing;
+                out.push((false, std::mem::take(&mut self.hold)));
+                return out;
+            };
+            self.hold = body[tag.len()..].to_string();
+            self.state = ThinkState::Inside;
         }
+        let end = ["</think>", "</thinking>"].iter()
+            .filter_map(|x| self.hold.find(x).map(|i| (i, x.len())))
+            .min();
+        if let Some((i, n)) = end {
+            let rest = self.hold[i + n..].trim_start().to_string();
+            let thought = self.hold[..i].to_string();
+            self.hold.clear();
+            self.state = if rest.is_empty() { ThinkState::After } else { ThinkState::Passing };
+            if !thought.is_empty() {
+                out.push((true, thought));
+            }
+            if !rest.is_empty() {
+                out.push((false, rest));
+            }
+            return out;
+        }
+        // Keep back enough that a closing tag split across chunks is still seen.
+        let mut cut = self.hold.len().saturating_sub("</thinking>".len());
+        while cut > 0 && !self.hold.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut > 0 {
+            let rest = self.hold.split_off(cut);
+            out.push((true, std::mem::replace(&mut self.hold, rest)));
+        }
+        out
     }
-    Ok(())
+
+    /// What was still held back when the reply ended.
+    pub fn finish(&mut self) -> Option<(bool, String)> {
+        let left = std::mem::take(&mut self.hold);
+        (!left.trim().is_empty()).then_some((self.state == ThinkState::Inside, left))
+    }
 }
 
 /// Read `finish_reason` / `finishReason` / `stop_reason` wherever it appears.
@@ -391,6 +700,8 @@ fn finish_of(v: &Value) -> Option<String> {
 /// Anthropic and Google spell truncation differently; normalise to "length".
 fn normalise_finish(raw: &str) -> String {
     match raw {
+        // One name for a model declining, whatever the provider calls it.
+        "refusal" | "content_filter" | "SAFETY" | "PROHIBITED_CONTENT" | "BLOCKLIST" => "refusal".into(),
         "max_tokens" | "MAX_TOKENS" | "length" => "length".into(),
         other => other.to_string(),
     }
@@ -402,6 +713,15 @@ fn parse_openai_delta(v: &Value, sink: &mut (impl FnMut(Chunk) + ?Sized)) {
     }
     if let Some(u) = v.get("usage") {
         sink(Chunk::Usage(TokenUsage {
+            reasoning_tokens: u
+                .pointer("/completion_tokens_details/reasoning_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            cache_write_tokens: u
+                .pointer("/prompt_tokens_details/cache_write_tokens")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0),
+            cost: u.get("cost").and_then(|x| x.as_f64()),
             prompt_tokens: u.get("prompt_tokens").and_then(|x| x.as_u64()).unwrap_or(0),
             completion_tokens: u
                 .get("completion_tokens")
@@ -409,6 +729,8 @@ fn parse_openai_delta(v: &Value, sink: &mut (impl FnMut(Chunk) + ?Sized)) {
                 .unwrap_or(0),
             cached_tokens: u
                 .pointer("/prompt_tokens_details/cached_tokens")
+                // DeepSeek's own name for the same number.
+                .or_else(|| u.get("prompt_cache_hit_tokens"))
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
         }));
@@ -453,14 +775,17 @@ fn parse_google_chunk(v: &Value, sink: &mut (impl FnMut(Chunk) + ?Sized)) {
     if let Some(u) = v.get("usageMetadata") {
         sink(Chunk::Usage(TokenUsage {
             prompt_tokens: u.get("promptTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
-            completion_tokens: u
-                .get("candidatesTokenCount")
-                .and_then(|x| x.as_u64())
-                .unwrap_or(0),
+            // Google counts thinking apart from the answer and bills for both.
+            completion_tokens: ["candidatesTokenCount", "thoughtsTokenCount"]
+                .iter()
+                .filter_map(|k| u.get(*k).and_then(|x| x.as_u64()))
+                .sum(),
+            reasoning_tokens: u.get("thoughtsTokenCount").and_then(|x| x.as_u64()).unwrap_or(0),
             cached_tokens: u
                 .get("cachedContentTokenCount")
                 .and_then(|x| x.as_u64())
                 .unwrap_or(0),
+            ..Default::default()
         }));
     }
     let Some(cands) = v.get("candidates").and_then(|c| c.as_array()) else {
@@ -522,6 +847,11 @@ fn parse_anthropic_event(v: &Value, sink: &mut (impl FnMut(Chunk) + ?Sized)) {
                         .get("cache_read_input_tokens")
                         .and_then(|x| x.as_u64())
                         .unwrap_or(0),
+                    cache_write_tokens: u
+                        .get("cache_creation_input_tokens")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0),
+                    ..Default::default()
                 }));
             }
         }
@@ -536,7 +866,7 @@ fn parse_anthropic_event(v: &Value, sink: &mut (impl FnMut(Chunk) + ?Sized)) {
                         .get("output_tokens")
                         .and_then(|x| x.as_u64())
                         .unwrap_or(0),
-                    cached_tokens: 0,
+                    ..Default::default()
                 }));
             }
         }
@@ -561,11 +891,7 @@ pub async fn stream_chat(
             match &c {
                 Chunk::Text(t) => st.emitted += t.len(),
                 Chunk::Finish(f) => st.finish_reason = Some(f.clone()),
-                Chunk::Usage(u) => {
-                    if u.prompt_tokens > 0 { st.usage.prompt_tokens = u.prompt_tokens; }
-                    if u.completion_tokens > 0 { st.usage.completion_tokens = u.completion_tokens; }
-                    if u.cached_tokens > 0 { st.usage.cached_tokens = u.cached_tokens; }
-                }
+                Chunk::Usage(u) => st.usage.absorb(u),
                 _ => {}
             }
             sink(c);
@@ -573,13 +899,19 @@ pub async fn stream_chat(
         match o.route.as_str() {
             "google" => stream_google(http, key, msgs, o, cancel, &mut tap).await?,
             "anthropic" => stream_anthropic(http, key, msgs, o, cancel, &mut tap).await?,
+            r if is_local(r) => stream_local(http, msgs, o, cancel, &mut tap).await?,
             _ => stream_openai_compatible(http, key, msgs, o, cancel, &mut tap).await?,
         }
     }
     Ok(stats)
 }
 
-/// Stream with automatic recovery.
+/// One local request at a time. Two at once on one machine do not run faster;
+/// they fight over the same memory until both time out.
+static LOCAL_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Stream with automatic recovery. Every model call in the app comes through
+/// here, so this is also where spending is limited and a call is traced.
 ///
 /// A fresh retry only happens when the attempt produced **no** text — once
 /// tokens have reached the user, re-running the request would duplicate them,
@@ -593,9 +925,74 @@ pub async fn stream_chat_resilient(
     cancel: Arc<AtomicBool>,
     mut sink: impl FnMut(Chunk),
 ) -> std::result::Result<StreamStats, ProviderError> {
-    let mut last: Option<ProviderError> = None;
+    let local = is_local(&o.route);
+    let card = crate::catalog::lookup_cached(&o.model);
+    // Checked before every call, not once per turn: a turn can make a dozen.
+    let paid = !local && !card.as_ref().is_some_and(|c| c.is_free());
+    if let Some(why) = crate::spend::refuse(paid) {
+        return Err(ProviderError { status: None, retry_after: None, message: why, transport: false });
+    }
+    let _turn = if local {
+        match wait_for(LOCAL_TURN.lock(), &cancel, std::time::Duration::from_secs(3_600), |_| {
+            sink(Chunk::Status("Waiting for the local model to finish its other reply…".into()));
+        })
+        .await
+        {
+            Waited::Done(g) => Some(g),
+            _ => return Ok(StreamStats { attempts: 1, ..Default::default() }),
+        }
+    } else {
+        None
+    };
 
-    for attempt in 0..MAX_ATTEMPTS {
+    let ctx_chars = o.system.len() + msgs.iter().map(|m| m.content.len()).sum::<usize>();
+    let span = crate::trace::start(&o.model, "llm", ctx_chars);
+    let (mut text, mut thought) = (String::new(), String::new());
+    let mut seen = TokenUsage::default();
+    let result = attempt_chat(http, key, msgs, o, cancel, |c| {
+        match &c {
+            Chunk::Text(t) => text.push_str(t),
+            Chunk::Reasoning(t) => thought.push_str(t),
+            Chunk::Usage(u) => seen.absorb(u),
+            _ => {}
+        }
+        sink(c);
+    })
+    .await;
+
+    // A call that died halfway was still billed for what it produced.
+    if seen.prompt_tokens == 0 && !text.is_empty() {
+        seen.prompt_tokens = (ctx_chars / 4) as u64;
+    }
+    if seen.completion_tokens == 0 {
+        seen.completion_tokens = ((text.len() + thought.len()) / 4) as u64;
+    }
+    let cost = if local { 0.0 } else {
+        seen.cost.unwrap_or_else(|| card.as_ref().map(|c| c.price(&seen)).unwrap_or(0.0))
+    };
+    crate::trace::end(span, crate::trace::Outcome {
+        usage: seen.clone(), cost, text: &text, reasoning: &thought,
+        error: result.as_ref().err().map(|e| e.message.clone()),
+    });
+    if seen.prompt_tokens + seen.completion_tokens > 0 {
+        crate::spend::record(&o.model, &seen, cost);
+    }
+    result.map(|st| StreamStats { usage: seen, cost, ..st })
+}
+
+async fn attempt_chat(
+    http: &reqwest::Client,
+    key: &str,
+    msgs: &[ChatMessage],
+    o: &ChatOptions,
+    cancel: Arc<AtomicBool>,
+    mut sink: impl FnMut(Chunk),
+) -> std::result::Result<StreamStats, ProviderError> {
+    let mut last: Option<ProviderError> = None;
+    // Replaying a local request makes the machine read the whole prompt again.
+    let tries = if is_local(&o.route) { 1 } else { MAX_ATTEMPTS };
+
+    for attempt in 0..tries {
         if cancel.load(Ordering::Relaxed) {
             return Ok(StreamStats { attempts: attempt + 1, ..Default::default() });
         }
@@ -623,7 +1020,7 @@ pub async fn stream_chat_resilient(
                         ..Default::default()
                     });
                 }
-                if !e.retryable() || attempt + 1 >= MAX_ATTEMPTS {
+                if !e.retryable() || attempt + 1 >= tries {
                     last = Some(e);
                     break;
                 }
@@ -636,7 +1033,8 @@ pub async fn stream_chat_resilient(
                     MAX_ATTEMPTS
                 )));
                 last = Some(e);
-                tokio::time::sleep(wait).await;
+                // Stop must work during the pause too.
+                wait_for(tokio::time::sleep(wait), &cancel, wait * 2, |_| {}).await;
             }
         }
     }
@@ -659,6 +1057,13 @@ async fn http_error(resp: reqwest::Response) -> ProviderError {
     ProviderError::http(status, retry_after, format!("{status}: {}", friendly(&body)))
 }
 
+/// Visible text, with any leading `<think>` block sent to the reasoning pane.
+fn sink_text(split: &mut ThinkSplitter, t: &str, sink: &mut (impl FnMut(Chunk) + ?Sized)) {
+    for (thinking, piece) in split.push(t) {
+        sink(if thinking { Chunk::Reasoning(piece) } else { Chunk::Text(piece) });
+    }
+}
+
 async fn stream_openai_compatible(
     http: &reqwest::Client,
     key: &str,
@@ -669,19 +1074,24 @@ async fn stream_openai_compatible(
 ) -> std::result::Result<(), ProviderError> {
     let url = format!("{}/chat/completions", resolve_base(&o.route));
     let body = build_openai_body(msgs, o, true);
-    let resp = auth_headers(http.post(&url), &o.route, key)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| ProviderError::transport(format!("Could not reach the provider: {e}")))?;
+    let req = auth_headers(http.post(&url), &o.route, key).json(&body);
+    let Some(resp) = send_watched(req, &o.route, "the provider", &cancel, sink).await? else {
+        return Ok(());
+    };
 
-    if !resp.status().is_success() {
-        return Err(http_error(resp).await);
-    }
-
-    read_sse(resp, &cancel, |payload| {
+    let mut split = ThinkSplitter::default();
+    read_sse(resp, &o.route, &cancel, |line| {
+        let payload = match line {
+            Line::Text(p) => p,
+            Line::Waiting(s) => {
+                if let Some(t) = waiting_note(&o.route, s) {
+                    sink(Chunk::Status(t));
+                }
+                return Ok(());
+            }
+        };
         if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            if let Some(err) = v.get("error") {
+            if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
                 let status = err.get("code").and_then(|c| c.as_u64()).unwrap_or(0) as u16;
                 let msg = friendly(&err.to_string());
                 return Err(if status >= 400 {
@@ -690,11 +1100,115 @@ async fn stream_openai_compatible(
                     ProviderError::transport(msg)
                 });
             }
-            parse_openai_delta(&v, sink);
+            parse_openai_delta(&v, &mut |c| match c {
+                Chunk::Text(t) => sink_text(&mut split, &t, sink),
+                other => sink(other),
+            });
         }
         Ok(())
     })
-    .await
+    .await?;
+    if let Some((thinking, t)) = split.finish() {
+        sink(if thinking { Chunk::Reasoning(t) } else { Chunk::Text(t) });
+    }
+    Ok(())
+}
+
+/// A model on this machine: make the request fit its window, then send it.
+async fn stream_local(
+    http: &reqwest::Client,
+    msgs: &[ChatMessage],
+    o: &ChatOptions,
+    cancel: Arc<AtomicBool>,
+    sink: &mut (impl FnMut(Chunk) + ?Sized),
+) -> std::result::Result<(), ProviderError> {
+    let model = wire_model(&o.route, &o.model);
+    let cfg = crate::local::config();
+    let facts = crate::local::facts(http, &o.route, &model).await;
+    if let Some(why) = crate::local::too_big(&facts, crate::local::ram_gb(), cfg.allow_large) {
+        return Err(ProviderError { status: None, retry_after: None, message: why, transport: false });
+    }
+    // A custom server on this machine states its own window in its settings.
+    let window = match crate::catalog::lookup_cached(&o.model) {
+        Some(c) if o.route.starts_with("custom:") && c.context > 0 => c.context as u32,
+        _ => crate::local::plan_window(&facts, cfg.ctx, crate::local::ram_gb()),
+    };
+    let fit = crate::local::fit(&o.system, msgs, window);
+    if let Some(note) = fit.note {
+        sink(Chunk::Status(note));
+    }
+    let mut o = o.clone();
+    o.system = fit.system;
+    o.temperature = o.temperature.min(cfg.temperature);
+    if facts.ollama_root.is_empty() {
+        return stream_openai_compatible(http, "", &fit.msgs, &o, cancel, sink).await;
+    }
+
+    // Ollama's own API, because its OpenAI one cannot set the window — and at
+    // the default size it silently drops the front of the prompt, which is
+    // where the instructions are.
+    let mut arr = vec![json!({"role": "system", "content": o.system})];
+    for m in &fit.msgs {
+        let mut v = json!({"role": m.role, "content": m.content});
+        let imgs: Vec<String> = m.images.iter().filter_map(|i| split_data_uri(i).map(|x| x.1)).collect();
+        if !imgs.is_empty() {
+            v["images"] = json!(imgs);
+        }
+        arr.push(v);
+    }
+    let mut body = json!({
+        "model": model,
+        "messages": arr,
+        "stream": true,
+        "keep_alive": format!("{}m", cfg.keep_minutes),
+        "options": {"num_ctx": window, "temperature": o.temperature},
+    });
+    // Never open-ended: a small model stuck in a loop would write forever.
+    // A long answer cut here is continued by the caller like any other.
+    let most = if o.max_tokens > 0 { o.max_tokens } else { window };
+    body["options"]["num_predict"] = json!(most.min(window / 2));
+    let req = http.post(format!("{}/api/chat", facts.ollama_root)).json(&body);
+    let Some(resp) = send_watched(req, &o.route, "Ollama", &cancel, sink).await? else {
+        return Ok(());
+    };
+    let mut split = ThinkSplitter::default();
+    read_lines(resp, &o.route, &cancel, |line| {
+        let t = match line {
+            Line::Text(t) => t,
+            Line::Waiting(s) => {
+                if let Some(t) = waiting_note(&o.route, s) {
+                    sink(Chunk::Status(t));
+                }
+                return Ok(());
+            }
+        };
+        let Ok(v) = serde_json::from_str::<Value>(t) else { return Ok(()) };
+        if let Some(e) = v.get("error").and_then(|x| x.as_str()) {
+            return Err(ProviderError { status: None, retry_after: None, message: e.to_string(), transport: false });
+        }
+        if let Some(r) = v.pointer("/message/thinking").and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
+            sink(Chunk::Reasoning(r.to_string()));
+        }
+        if let Some(t) = v.pointer("/message/content").and_then(|x| x.as_str()).filter(|x| !x.is_empty()) {
+            sink_text(&mut split, t, sink);
+        }
+        if v.get("done").and_then(|x| x.as_bool()) == Some(true) {
+            let n = |k: &str| v.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+            sink(Chunk::Usage(TokenUsage {
+                prompt_tokens: n("prompt_eval_count"),
+                completion_tokens: n("eval_count"),
+                ..Default::default()
+            }));
+            let why = v.get("done_reason").and_then(|x| x.as_str()).unwrap_or("stop");
+            sink(Chunk::Finish(normalise_finish(why)));
+        }
+        Ok(())
+    })
+    .await?;
+    if let Some((thinking, t)) = split.finish() {
+        sink(if thinking { Chunk::Reasoning(t) } else { Chunk::Text(t) });
+    }
+    Ok(())
 }
 
 async fn stream_google(
@@ -707,9 +1221,8 @@ async fn stream_google(
 ) -> std::result::Result<(), ProviderError> {
     let model = o.model.trim_start_matches("google/");
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
-        urlencoding::encode(model),
-        urlencoding::encode(key)
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:streamGenerateContent?alt=sse",
+        urlencoding::encode(model)
     );
 
     let mut contents: Vec<Value> = Vec::new();
@@ -738,19 +1251,16 @@ async fn stream_google(
         body["generationConfig"]["thinkingConfig"] = json!({"includeThoughts": true});
     }
 
-    let resp = http
-        .post(&url)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| ProviderError::transport(format!("Could not reach Google AI Studio: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(http_error(resp).await);
-    }
+    let req = http.post(&url).header("x-goog-api-key", key).json(&body);
+    let Some(resp) = send_watched(req, &o.route, "Google AI Studio", &cancel, sink).await? else {
+        return Ok(());
+    };
 
-    read_sse(resp, &cancel, |payload| {
-        if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            parse_google_chunk(&v, sink);
+    read_sse(resp, &o.route, &cancel, |line| {
+        if let Line::Text(payload) = line {
+            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                parse_google_chunk(&v, sink);
+            }
         }
         Ok(())
     })
@@ -765,7 +1275,8 @@ async fn stream_anthropic(
     cancel: Arc<AtomicBool>,
     sink: &mut (impl FnMut(Chunk) + ?Sized),
 ) -> std::result::Result<(), ProviderError> {
-    let model = o.model.trim_start_matches("anthropic/");
+    // OpenRouter writes `claude-opus-5.5`; Anthropic's own ids use a dash.
+    let model = o.model.trim_start_matches("anthropic/").replace('.', "-");
     let mut arr: Vec<Value> = Vec::new();
     for m in msgs {
         if m.role == "system" {
@@ -784,57 +1295,80 @@ async fn stream_anthropic(
         arr.push(json!({"role": m.role, "content": parts}));
     }
 
-    // Anthropic requires the field, so Unlimited becomes a generous number.
-    let anthropic_max = if o.max_tokens > 0 { o.max_tokens } else { 64_000 };
-    let mut body = json!({
-        "model": model,
-        "messages": arr,
-        "max_tokens": anthropic_max,
-        "temperature": o.temperature,
-        "stream": true,
-    });
-    if !o.system.trim().is_empty() {
-        // A turn re-sends this system block on every continuation, retrieval
-        // and repair round, and it carries the whole project. Marking it
-        // cacheable makes those repeats cost a fraction of the first one.
-        // Below the minimum cacheable size the marker is refused, so send the
-        // plain string instead.
-        body["system"] = if cacheable(&o.system) {
-            json!([{
-                "type": "text",
-                "text": o.system,
-                "cache_control": {"type": "ephemeral"}
-            }])
-        } else {
-            json!(o.system)
-        };
-    }
-    if matches!(o.reasoning_effort.as_str(), "high" | "max") {
-        let budget = (anthropic_max as i64 / 2).clamp(1024, 32000);
-        body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
-        // Extended thinking requires an unconstrained temperature.
-        body.as_object_mut().unwrap().remove("temperature");
-    }
-
-    let resp = http
+    let body = anthropic_body(&model, arr, o);
+    let req = http
         .post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", key)
         .header("anthropic-version", "2023-06-01")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| ProviderError::transport(format!("Could not reach Anthropic: {e}")))?;
-    if !resp.status().is_success() {
-        return Err(http_error(resp).await);
-    }
+        .json(&body);
+    let Some(resp) = send_watched(req, &o.route, "Anthropic", &cancel, sink).await? else {
+        return Ok(());
+    };
 
-    read_sse(resp, &cancel, |payload| {
-        if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            parse_anthropic_event(&v, sink);
+    read_sse(resp, &o.route, &cancel, |line| {
+        if let Line::Text(payload) = line {
+            if let Ok(v) = serde_json::from_str::<Value>(payload) {
+                parse_anthropic_event(&v, sink);
+            }
         }
         Ok(())
     })
     .await
+}
+
+/// `(major, minor)` out of a Claude id. Unknown ids count as newest: the next
+/// model will follow the newest rules, not the oldest.
+fn claude_version(model: &str) -> (u32, u32) {
+    let nums: Vec<u32> = model
+        .split(['-', '.', ':', '/'])
+        .filter_map(|p| p.parse::<u32>().ok())
+        .filter(|n| *n < 100) // a date suffix is not a version
+        .collect();
+    match nums.as_slice() {
+        [] => (99, 0),
+        [a] => (*a, 0),
+        [a, b, ..] => (*a, *b),
+    }
+}
+
+/// The request for Anthropic's own API.
+///
+/// How thinking is asked for changed with 4.6, and from 4.7 a temperature or a
+/// thinking budget is refused outright — so sending either to a current model
+/// failed every request made with an Anthropic key.
+fn anthropic_body(model: &str, messages: Vec<Value>, o: &ChatOptions) -> Value {
+    // Anthropic requires the field, so Unlimited becomes a generous number.
+    let max = if o.max_tokens > 0 { o.max_tokens } else { 64_000 };
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "max_tokens": max,
+        "stream": true,
+    });
+    if !o.system.trim().is_empty() {
+        body["system"] = system_blocks(&o.system);
+    }
+    let effort = match o.reasoning_effort.as_str() {
+        e @ ("low" | "medium" | "high" | "max") => Some(e),
+        _ => None,
+    };
+    if claude_version(model) >= (4, 6) {
+        match effort {
+            Some(e) => {
+                // `summarized` so the reasoning pane has something to show;
+                // these models return it empty by default.
+                body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+                body["output_config"] = json!({"effort": e});
+            }
+            // Several cannot turn thinking off; low effort is the nearest thing.
+            None => body["output_config"] = json!({"effort": "low"}),
+        }
+    } else if matches!(effort, Some("high" | "max")) && max > 2048 {
+        body["thinking"] = json!({"type": "enabled", "budget_tokens": (max / 2).clamp(1024, 32_000)});
+    } else {
+        body["temperature"] = json!(o.temperature);
+    }
+    body
 }
 
 pub fn split_data_uri(uri: &str) -> Option<(String, String)> {
@@ -996,9 +1530,8 @@ fn prompt_with_aspect(r: &ImageRequest) -> String {
 async fn google_image(http: &reqwest::Client, key: &str, r: &ImageRequest) -> Result<Vec<String>> {
     let model = r.model.trim_start_matches("google/");
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        urlencoding::encode(model),
-        urlencoding::encode(key)
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        urlencoding::encode(model)
     );
     let mut parts = vec![json!({"text": prompt_with_aspect(r)})];
     for img in &r.refs {
@@ -1012,6 +1545,7 @@ async fn google_image(http: &reqwest::Client, key: &str, r: &ImageRequest) -> Re
     });
     let resp = http
         .post(&url)
+        .header("x-goog-api-key", key)
         .json(&body)
         .timeout(std::time::Duration::from_secs(180))
         .send()
@@ -1203,9 +1737,8 @@ async fn google_audio(
         r.model.trim_start_matches("google/")
     };
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent?key={}",
-        urlencoding::encode(model),
-        urlencoding::encode(key)
+        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
+        urlencoding::encode(model)
     );
     let voice = if r.voice.is_empty() { "Kore" } else { &r.voice };
     let body = json!({
@@ -1217,7 +1750,7 @@ async fn google_audio(
             }
         }
     });
-    let resp = http.post(&url).json(&body)
+    let resp = http.post(&url).header("x-goog-api-key", key).json(&body)
         .timeout(std::time::Duration::from_secs(180))
         .send().await?;
     let status = resp.status();
@@ -1268,11 +1801,12 @@ pub fn pcm_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
 pub async fn test_key(http: &reqwest::Client, route: &str, key: &str) -> Result<String> {
     match route {
         "google" => {
-            let url = format!(
-                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1&key={}",
-                urlencoding::encode(key)
-            );
-            let r = http.get(url).timeout(std::time::Duration::from_secs(20)).send().await?;
+            let r = http
+                .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1")
+                .header("x-goog-api-key", key)
+                .timeout(std::time::Duration::from_secs(20))
+                .send()
+                .await?;
             if r.status().is_success() {
                 Ok("Google AI Studio key is live.".into())
             } else {
@@ -1344,6 +1878,133 @@ pub async fn test_key(http: &reqwest::Client, route: &str, key: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn o(route: &str, model: &str, effort: &str) -> ChatOptions {
+        ChatOptions {
+            model: model.into(), route: route.into(), temperature: 0.7, max_tokens: 9_000,
+            reasoning_effort: effort.into(), system: "s".into(),
+        }
+    }
+
+    #[test]
+    fn a_character_split_across_two_network_chunks_survives() {
+        let mut b = LineBuf::default();
+        let bytes = "data: caf\u{e9} \u{1f680}\n".as_bytes();
+        let mut lines = Vec::new();
+        for byte in bytes {
+            lines.extend(b.push(&[*byte]));
+        }
+        assert_eq!(lines, vec!["data: caf\u{e9} \u{1f680}"]);
+        // The last line counts even when the server never ends it.
+        assert!(b.push(b"data: end").is_empty());
+        assert_eq!(b.rest(), "data: end");
+    }
+
+    fn split(parts: &[&str]) -> (String, String) {
+        let mut t = ThinkSplitter::default();
+        let mut out: Vec<(bool, String)> = parts.iter().flat_map(|p| t.push(p)).collect();
+        out.extend(t.finish());
+        let pick = |want: bool| out.iter().filter(|x| x.0 == want).map(|x| x.1.as_str()).collect::<String>();
+        (pick(true), pick(false))
+    }
+
+    #[test]
+    fn leading_thinking_is_taken_out_of_the_reply_however_it_is_chunked() {
+        let text = "\n<think>first I plan\u{2026} caf\u{e9}</think>\n\n<vibe:write path=\"a\">x</vibe:write>";
+        let chars: Vec<String> = text.chars().map(|c| c.to_string()).collect();
+        let one: Vec<&str> = chars.iter().map(|s| s.as_str()).collect();
+        for parts in [vec![text], one] {
+            let (thought, reply) = split(&parts);
+            assert_eq!(thought, "first I plan\u{2026} caf\u{e9}");
+            assert_eq!(reply, "<vibe:write path=\"a\">x</vibe:write>");
+        }
+    }
+
+    #[test]
+    fn a_think_tag_inside_the_users_own_file_is_left_alone() {
+        let t = "Here: <vibe:write path=\"a.html\"><think>mine</think></vibe:write>";
+        assert_eq!(split(&[t]), (String::new(), t.to_string()));
+        assert_eq!(split(&["<thin", "g>"]).1, "<thing>");
+        // Cut off mid-thought: that is thinking, not a reply.
+        assert_eq!(split(&["<think>still going"]), ("still going".into(), String::new()));
+    }
+
+    #[test]
+    fn claude_requests_carry_only_what_that_model_accepts() {
+        // 4.7 and later refuse a temperature or a thinking budget with a 400.
+        for m in ["claude-opus-5-5", "claude-opus-4-7", "claude-fable-5-2", "claude-haiku-5-5", "claude-sonnet-5", "claude-whatever-next"] {
+            let b = anthropic_body(m, vec![], &o("anthropic", m, "high"));
+            assert!(b.get("temperature").is_none(), "{m}");
+            assert!(b.pointer("/thinking/budget_tokens").is_none(), "{m}");
+            assert_eq!(b["thinking"]["type"], "adaptive", "{m}");
+            assert_eq!(b["output_config"]["effort"], "high", "{m}");
+            // Off cannot be asked for on several of these, so it is not.
+            let off = anthropic_body(m, vec![], &o("anthropic", m, "off"));
+            assert!(off.get("thinking").is_none(), "{m}");
+        }
+        // Older ones still work the older way.
+        for m in ["claude-haiku-4-5", "claude-sonnet-4-5-20250929", "claude-3-5-sonnet-20241022"] {
+            let b = anthropic_body(m, vec![], &o("anthropic", m, "high"));
+            assert_eq!(b["thinking"]["type"], "enabled", "{m}");
+            assert!(b.get("output_config").is_none(), "{m}");
+            assert!(anthropic_body(m, vec![], &o("anthropic", m, "off")).get("temperature").is_some(), "{m}");
+        }
+    }
+
+    #[test]
+    fn only_openrouter_is_sent_openrouters_own_parameters() {
+        let r = build_openai_body(&[], &o("openrouter", "x/y", "high"), true);
+        assert_eq!(r["reasoning"]["effort"], "high");
+        assert_eq!(r["usage"]["include"], true);
+        for route in ["groq", "deepseek", "openai", "zai"] {
+            let b = build_openai_body(&[], &o(route, "some-model", "high"), true);
+            assert!(b.get("reasoning").is_none() && b.get("usage").is_none(), "{route}");
+            assert!(b.get("max_tokens").is_some() && b.get("temperature").is_some(), "{route}");
+        }
+        for m in ["gpt-5.2", "o3", "o4-mini", "gpt-6"] {
+            let b = build_openai_body(&[], &o("openai", m, "high"), true);
+            assert_eq!(b["reasoning_effort"], "high", "{m}");
+            assert_eq!(b["max_completion_tokens"], 9_000, "{m}");
+            assert!(b.get("max_tokens").is_none() && b.get("temperature").is_none(), "{m}");
+        }
+        for m in ["gpt-4o", "gpt-4.1", "omni", "gpt-5-chat-latest"] {
+            assert!(!openai_reasoner(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn the_unchanging_half_of_a_prompt_gets_its_own_cache_mark() {
+        let stable = "a".repeat(6_000);
+        let sys = format!("{stable}{CACHE_SPLIT}project");
+        let v = system_blocks(&sys);
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["text"], stable);
+        assert!(v[0]["cache_control"].is_object() && v[1]["cache_control"].is_object());
+        assert_eq!(system_blocks("short"), json!("short"), "too short to be worth caching");
+        let claude = ChatOptions { system: sys.clone(), ..o("openrouter", "anthropic/claude-opus-5.5", "off") };
+        assert!(build_openai_body(&[], &claude, true)["messages"][0]["content"].is_array());
+        let other = ChatOptions { system: sys, ..o("openrouter", "openai/gpt-5", "off") };
+        assert!(build_openai_body(&[], &other, true)["messages"][0]["content"].is_string());
+    }
+
+    #[test]
+    fn cached_tokens_are_billed_at_the_cache_price() {
+        let card = crate::catalog::ModelCard { price_in: 4.0, price_out: 20.0, price_cached: 0.2, ..Default::default() };
+        let u = TokenUsage { prompt_tokens: 1_000_000, cached_tokens: 900_000, completion_tokens: 100_000, ..Default::default() };
+        assert!((card.price(&u) - (0.4 + 0.18 + 2.0)).abs() < 1e-9, "{}", card.price(&u));
+        // An unknown cache price is billed in full rather than as free.
+        let unknown = crate::catalog::ModelCard { price_cached: 0.0, ..card };
+        assert!((unknown.price(&u) - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_failed_request_never_prints_where_it_was_going() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let e = rt.block_on(reqwest::Client::new().get("http://127.0.0.1:1/x?key=not-a-real-secret").send()).unwrap_err();
+        assert!(e.to_string().contains("not-a-real-secret"), "the hazard this guards against");
+        assert!(!net_err("Could not reach it", e).to_string().contains("not-a-real-secret"));
+    }
+
 
     fn collect(f: impl FnOnce(&mut dyn FnMut(Chunk))) -> (String, String, Vec<String>, TokenUsage) {
         let (t, k, i, u, _) = collect_full(f);

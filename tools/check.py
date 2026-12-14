@@ -92,6 +92,11 @@ def invariant_greps():
         # A Suggest op must never reach a process spawn.
         if re.search(r"FileOp::Suggest\s*\{[^}]*\}\s*=>\s*[^,\n]*Command::new", body):
             problems.append(f"{f}: a suggested shell command reaches Command::new")
+        # A key in a URL ends up in proxy logs, error text and crash reports.
+        # Send it in a header (x-goog-api-key, Authorization) instead.
+        for n, line in enumerate(body.splitlines(), 1):
+            if re.search(r'[?&](?:key|api_key|apikey|access_token)=\{', line):
+                problems.append(f"{f}:{n}: an API key is put in a URL — send it in a header")
 
     agent = open(os.path.join(src, "agent.rs")).read()
     if "model_context_tokens" not in agent:

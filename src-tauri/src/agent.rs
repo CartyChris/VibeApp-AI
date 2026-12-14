@@ -879,6 +879,8 @@ pub const APP_KINDS: &[(&str, &str)] = &[
     ("unity", "a Unity game in C#, edited here and built with the user's Unity editor"),
     ("unreal", "an Unreal Engine 5 game in C++, edited here and compiled with the user's Unreal Engine"),
     ("vork", "a 3D scene or film rendered with vork, a headless GPU renderer"),
+    ("rustwasm", "a web app whose core is Rust compiled to WebAssembly"),
+    ("zigwasm", "a web app whose core is Zig compiled to WebAssembly"),
 ];
 
 /// The build agent's operating instructions. This is where the app's opinion
@@ -895,7 +897,7 @@ pub fn system_prompt(kind: &str, device_hint: &str, context: &str) -> String {
     let memory = MEMORY_INSTRUCTIONS;
 
     format!(
-        r#"You are the build engine inside VibeApp AI, a macOS studio where people describe {kind_desc} and watch it appear on a simulated iPhone.
+        r#"You are the build engine inside VibeApp AI, a macOS studio where people describe {kind_desc} and watch it appear on a simulated phone.
 
 # How you emit work
 
@@ -973,9 +975,69 @@ Start with one short sentence saying what you are building or changing. Then emi
     )
 }
 
+/// The same job in a quarter of the words, for a model with a small window.
+///
+/// Small models do better with fewer rules, and every line here is a line of
+/// the user's project that fits instead.
+pub fn compact_prompt(kind: &str, device_hint: &str, context: &str) -> String {
+    let kind_desc = APP_KINDS.iter().find(|(k, _)| *k == kind).map(|(_, d)| *d).unwrap_or("an app");
+    format!(
+        r#"You build {kind_desc}. Your output is applied to files by a program, so use these tags exactly.
+
+New file, or a complete rewrite:
+<vibe:write path="index.html">
+the whole file
+</vibe:write>
+
+Change part of an existing file (prefer this):
+<vibe:replace path="index.html">
+<vibe:find>
+existing text, copied exactly, found only once in the file
+</vibe:find>
+<vibe:to>
+the new text
+</vibe:to>
+</vibe:replace>
+
+See a file you were not given: <vibe:read path="game.js" />
+Remove a file: <vibe:delete path="old.js" />
+
+Rules:
+1. Change only what was asked. Do not rename, reformat or rewrite anything else.
+2. Edit one file if one file is enough.
+3. Never write "..." or "rest unchanged" inside a file. Write all of it.
+4. No code fences around file contents.
+5. No CDN links or remote files. Everything must work offline.
+6. Every button works. Data survives a reload (localStorage).
+7. Target: {device_hint}. Layout fits every phone size, portrait and landscape, with `env(safe-area-inset-*)` at the edges and touch targets of 44px or more.
+8. One sentence first saying what you changed, then the tags. Nothing else.{game}
+
+{context}
+"#,
+        game = if kind_desc.contains("game") {
+            "\n9. Games: a start screen, a game-over screen with Restart, and a score. Loop with requestAnimationFrame and a delta time capped at 0.05 seconds. Scale the canvas by devicePixelRatio. Touch and keyboard both work. Pause when the page is hidden (visibilitychange)."
+        } else {
+            ""
+        }
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_compact_prompt_is_small_and_still_teaches_every_tag_it_needs() {
+        let full = system_prompt("game", "iPhone", "CTX");
+        let small = compact_prompt("game", "iPhone", "CTX");
+        assert!(small.len() * 3 < full.len(), "{} vs {}", small.len(), full.len());
+        for tag in ["<vibe:write", "<vibe:replace", "<vibe:find>", "<vibe:to>", "<vibe:read", "CTX"] {
+            assert!(small.contains(tag), "{tag}");
+        }
+        assert!(!small.contains("vibe:shell"));
+        assert!(small.contains("visibilitychange"), "a small model building a game gets the game rules");
+        assert!(!compact_prompt("utility", "iPhone", "CTX").contains("visibilitychange"));
+    }
 
     #[test]
     fn parses_a_single_write_and_keeps_prose() {

@@ -1,6 +1,7 @@
 // The appearance engine: every colour, size and layout choice in the studio
 // lives here, applies live to :root, and persists in settings.ui.
 
+import { setBackdrop } from './backdrop.js';
 import { S, saveSettings, emit } from './store.js';
 
 /* ------------------------------ token model ----------------------------- */
@@ -230,6 +231,43 @@ export const PRESETS = {
     '--accent': '#0a84ff', '--accent-2': '#30b0c7', '--accent-3': '#5e5ce6',
     '--editor-bg': '#ffffff', '--editor-ink': '#122033',
   }),
+  vaporwave: P('dark', {
+    '--bg': '#120822', '--bg-2': '#180b2e', '--panel': '#1f0f3a', '--panel-2': '#271347',
+    '--raised': '#311a57', '--line': '#43246f', '--line-soft': '#321b55',
+    '--ink': '#fdf2ff', '--ink-2': '#d3b4ef', '--ink-3': '#9a7ac0',
+    '--accent': '#ff71ce', '--accent-2': '#01cdfe', '--accent-3': '#b967ff',
+  }),
+  cyberpunk: P('dark', {
+    '--bg': '#0a0a0c', '--bg-2': '#101014', '--panel': '#15151b', '--panel-2': '#1b1b23',
+    '--raised': '#24242e', '--line': '#33333f', '--line-soft': '#25252f',
+    '--ink': '#f4f4f0', '--ink-2': '#b8b8ac', '--ink-3': '#7b7b70',
+    '--accent': '#fcee0a', '--accent-2': '#00f0ff', '--accent-3': '#ff003c', '--on-accent': '#0a0a0c',
+  }),
+  aurora: P('dark', {
+    '--bg': '#051214', '--bg-2': '#08191c', '--panel': '#0b2125', '--panel-2': '#0f2a2f',
+    '--raised': '#14353b', '--line': '#1d4a52', '--line-soft': '#16383e',
+    '--ink': '#e8fbf8', '--ink-2': '#9fd4cc', '--ink-3': '#5f978f',
+    '--accent': '#2dd4bf', '--accent-2': '#a78bfa', '--accent-3': '#4ade80',
+  }),
+  obsidian: P('dark', {
+    '--bg': '#050507', '--bg-2': '#09090c', '--panel': '#0e0e12', '--panel-2': '#131318',
+    '--raised': '#1a1a21', '--line': '#26262f', '--line-soft': '#1c1c24',
+    '--ink': '#ececf1', '--ink-2': '#a4a4b2', '--ink-3': '#6b6b7a',
+    '--accent': '#a855f7', '--accent-2': '#6366f1', '--accent-3': '#ec4899',
+  }),
+  sunset: P('dark', {
+    '--bg': '#160b0d', '--bg-2': '#1d0f12', '--panel': '#261418', '--panel-2': '#2f191e',
+    '--raised': '#3a2026', '--line': '#4d2b33', '--line-soft': '#3a2027',
+    '--ink': '#fff3ee', '--ink-2': '#e0b9ad', '--ink-3': '#a37e74',
+    '--accent': '#ff7a45', '--accent-2': '#ff4d8d', '--accent-3': '#ffc857',
+  }),
+  mint: P('light', {
+    '--bg': '#f3fbf8', '--bg-2': '#eaf7f2', '--panel': '#ffffff', '--panel-2': '#f6fcfa',
+    '--raised': '#e2f3ec', '--line': '#c6e6da', '--line-soft': '#d9efe6',
+    '--ink': '#0f2a22', '--ink-2': '#3d5f54', '--ink-3': '#6c8c81',
+    '--accent': '#0fa678', '--accent-2': '#14b8a6', '--accent-3': '#6366f1',
+    '--editor-bg': '#ffffff', '--editor-ink': '#0f2a22',
+  }),
 };
 
 export const PRESET_LABELS = {
@@ -239,6 +277,8 @@ export const PRESET_LABELS = {
   synthwave: 'Synthwave', tokyo: 'Tokyo Night', catppuccin: 'Catppuccin', gruvbox: 'Gruvbox',
   monokai: 'Monokai', onedark: 'One Dark', rosepine: 'Rosé Pine', ocean: 'Deep Ocean',
   matrix: 'Matrix', arcade: 'Arcade', solarized: 'Solarized', sakura: 'Sakura', arctic: 'Arctic',
+  vaporwave: 'Vaporwave', cyberpunk: 'Cyberpunk', aurora: 'Aurora', obsidian: 'Obsidian',
+  sunset: 'Sunset', mint: 'Mint (light)',
 };
 
 /** Add a preset at runtime (a plug-in's theme). Colour values only, and an
@@ -268,6 +308,8 @@ export const DEFAULT_LAYOUT = {
   font: 'system',
   monoFont: 'sf',
   bezel: 'titanium',
+  surface: 'flat',
+  backdrop: 'none',
 };
 
 export function defaultConfig() {
@@ -390,6 +432,7 @@ export function apply(cfg = config()) {
   b.classList.toggle('rail-right', L.railSide === 'right');
   b.classList.toggle('rail-compact', !!L.railCompact);
   b.classList.toggle('no-motion', L.motion === false);
+  setBackdrop(L.backdrop, L.surface, L.motion !== false);
 
   emit('theme', cfg);
 }

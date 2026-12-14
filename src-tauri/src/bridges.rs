@@ -231,6 +231,7 @@ pub fn as_model_cards() -> Vec<crate::catalog::ModelCard> {
             out_mod: vec!["text".into()],
             price_in: 0.0,
             price_out: 0.0,
+            price_cached: 0.0,
             price_img: 0.0,
             tools: true,
             reasoning: true,

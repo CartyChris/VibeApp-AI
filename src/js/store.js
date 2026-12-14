@@ -31,7 +31,6 @@ export const S = {
   attachments: [],
   activePanel: 'preview',
   freeMode: false,
-  budgetCap: 0,
 
   // A changeset waiting for approval (review/sandbox mode), and whether the
   // preview is currently showing the sandboxed copy rather than the project.
@@ -185,6 +184,16 @@ export function hasKey(id) {
   return !!S.keys.find(k => k.id === id && k.present);
 }
 
+/** Whether a turn can be sent: a cloud key, or a model that needs none
+ *  (a local runtime, a signed-in CLI, a custom provider). */
 export function anyKey() {
-  return S.keys.some(k => k.present);
+  const r = currentModel()?.route || '';
+  return S.keys.some(k => k.present) || r.startsWith('local') || r === 'cli' || r.startsWith('custom:');
+}
+
+/** The spend the backend has recorded, which the frontend's copy of the
+ *  settings does not see change on its own. */
+export async function refreshSpend() {
+  const s = await call('get_settings').catch(() => null);
+  if (s) { S.settings.session_cost = s.session_cost; emit('spend', s.session_cost); }
 }

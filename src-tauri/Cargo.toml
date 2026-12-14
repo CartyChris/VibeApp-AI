@@ -1,6 +1,6 @@
 [package]
 name = "vibeapp-ai"
-version = "1.3.0"
+version = "1.4.0"
 description = "Build iOS, web and desktop apps by describing them."
 authors = ["VibeApp AI"]
 edition = "2021"

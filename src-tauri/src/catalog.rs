@@ -28,6 +28,8 @@ pub struct ModelCard {
     /// USD per 1M tokens.
     pub price_in: f64,
     pub price_out: f64,
+    /// USD per 1M prompt tokens read from the provider's cache. 0 = not known.
+    pub price_cached: f64,
     /// USD per 1K images.
     pub price_img: f64,
     pub tools: bool,
@@ -60,6 +62,7 @@ impl Default for ModelCard {
             out_mod: vec!["text".into()],
             price_in: 0.0,
             price_out: 0.0,
+            price_cached: 0.0,
             price_img: 0.0,
             tools: false,
             reasoning: false,
@@ -105,6 +108,22 @@ impl ModelCard {
         }
         (prompt_tokens as f64 / 1_000_000.0) * self.price_in
             + (completion_tokens as f64 / 1_000_000.0) * self.price_out
+    }
+    /// What a finished call cost, with cache reads at their own price. A cache
+    /// price we do not know is billed in full: better to overstate than under.
+    pub fn price(&self, u: &crate::providers::TokenUsage) -> f64 {
+        if self.is_variable() {
+            return 0.0;
+        }
+        let cached = u.cached_tokens.min(u.prompt_tokens);
+        let written = u.cache_write_tokens.min(u.prompt_tokens - cached);
+        let plain = u.prompt_tokens - cached - written;
+        let read_price = if self.price_cached > 0.0 { self.price_cached } else { self.price_in };
+        (plain as f64 * self.price_in
+            + cached as f64 * read_price
+            + written as f64 * self.price_in * 1.25
+            + u.completion_tokens as f64 * self.price_out)
+            / 1_000_000.0
     }
     /// Category used by the API marketplace filter chips.
     pub fn category(&self) -> &'static str {
@@ -194,6 +213,8 @@ struct OrPricing {
     completion: Option<String>,
     #[serde(default)]
     image: Option<String>,
+    #[serde(default)]
+    input_cache_read: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -292,6 +313,7 @@ pub async fn fetch_openrouter(http: &reqwest::Client) -> Result<Vec<ModelCard>> 
                 out_mod,
                 price_in: parse_price(&pricing.prompt) * 1_000_000.0,
                 price_out,
+                price_cached: parse_price(&pricing.input_cache_read) * 1_000_000.0,
                 price_img: parse_price(&pricing.image) * 1000.0,
                 tools: sp.iter().any(|p| p == "tools"),
                 reasoning,
@@ -329,12 +351,10 @@ pub async fn fetch_google(http: &reqwest::Client, key: &str) -> Result<Vec<Model
         models: Vec<GModel>,
     }
 
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key={}",
-        urlencoding::encode(key)
-    );
+    // The key goes in a header: in the URL, any network error would print it.
     let resp: Resp = http
-        .get(url)
+        .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200")
+        .header("x-goog-api-key", key)
         .timeout(std::time::Duration::from_secs(25))
         .send()
         .await?
@@ -595,6 +615,12 @@ pub fn lookup_cached(id: &str) -> Option<ModelCard> {
     // no window, price or route anywhere that resolves a card by id.
     if let Some(m) = lookup(&custom_models(), id) {
         return Some(m);
+    }
+    // A local model is never in the list, so without this it had no window and
+    // no route: the swarm sent it to OpenRouter and the prompt overran it.
+    if let Some((rt, name)) = crate::local::split_id(id) {
+        let label = crate::local::runtime(&rt).map(|r| r.name).unwrap_or_else(|| rt.clone());
+        return Some(crate::local::as_model_card(&rt, &label, &name));
     }
     if let Some(c) = read_cache() {
         if let Some(m) = lookup(&c, id) {

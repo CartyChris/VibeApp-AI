@@ -324,6 +324,53 @@ reg({
 /* Local models — Ollama, LM Studio, llama.cpp, Unsloth                       */
 /* ========================================================================== */
 
+/** How local models are run. Every number here goes to the server with each
+ *  request, so nothing depends on how the runtime was configured. */
+function localSettingsCard() {
+  const st = S.settings;
+  const num = (key, label, help, min, max, step) => {
+    const input = el('input', { class: 'field narrow', type: 'number', min, max, step, value: st[key] });
+    input.onchange = async () => {
+      const v = Math.min(max, Math.max(min, Number(input.value) || 0));
+      input.value = v;
+      await saveSettings({ [key]: v });
+    };
+    return el('div', { class: 'row engine-tool' }, el('div', { class: 'grow' }, el('b', { text: label }), el('div', { class: 'hint', text: help })), input);
+  };
+  const flag = (key, label, help) => {
+    const box = el('input', { type: 'checkbox', checked: !!st[key] });
+    box.onchange = () => saveSettings({ [key]: box.checked });
+    return el('label', { class: 'row engine-tool' }, el('div', { class: 'grow' }, el('b', { text: label }), el('div', { class: 'hint', text: help })), box);
+  };
+  return el('div', { class: 'card' },
+    el('h4', { text: 'How local models run' }),
+    num('local_ctx', 'Context window (tokens)', '0 picks one from the model and this Mac\'s memory. Ollama otherwise uses a small window and silently drops the start of the prompt — the instructions.', 0, 262144, 1024),
+    num('local_temperature', 'Temperature', 'Low keeps code edits exact. 0.2–0.3 suits most local coding models.', 0, 1.5, 0.05),
+    num('local_keep_minutes', 'Keep loaded (minutes)', 'How long the model stays in memory after a reply. 0 frees it at once; reloading costs time on the next message.', 0, 1440, 1),
+    flag('local_handoff', 'Let a cloud model finish when a local one fails', 'Off keeps everything on this Mac. On sends the conversation to the next model in the chain, which may be paid.'),
+    flag('local_allow_large', 'Allow models that may not fit in memory', 'Off refuses a model estimated to need more than three quarters of this Mac\'s memory.'));
+}
+
+/** What the running server says about one model. Loads nothing. */
+async function localFacts(runtime, name, host) {
+  clear(host);
+  host.textContent = 'Asking…';
+  const f = await call('local_facts', { runtime, model: name }).catch(e => ({ error: String(e) }));
+  clear(host);
+  if (f.error) { host.textContent = f.error; return; }
+  const bits = [`window ${f.window.toLocaleString()} tokens`];
+  if (f.facts.max_ctx) bits.push(`model supports ${f.facts.max_ctx.toLocaleString()}`);
+  if (f.facts.size_gb) bits.push(`${f.facts.size_gb.toFixed(1)} GB`);
+  bits.push(f.facts.loaded ? 'loaded now' : 'not loaded');
+  host.append(el('span', { text: bits.join(' · ') }));
+  if (f.problem) host.append(el('div', { class: 'note warn', text: f.problem }));
+  if (f.facts.loaded && runtime === 'ollama') {
+    host.append(el('button', { class: 'btn xs ghost', style: { marginLeft: '8px' }, text: 'Unload', onclick: async () => {
+      if (await guard(() => call('local_unload', { runtime, model: name }), 'Unloading') !== undefined) { ok(`${name} unloaded.`); localFacts(runtime, name, host); }
+    } }));
+  }
+}
+
 reg({
   id: 'local', label: 'Local', icon: icon('agents'), group: 1,
   mount(host) {
@@ -340,6 +387,8 @@ reg({
         el('span', { text:
           `It only talks to a server you started yourself. This Mac has ${ram ? ram.toFixed(0) + ' GB' : 'unknown'} of RAM — `
           + 'loading a model larger than it can hold will make the machine swap or run out of memory.' })));
+
+      body.append(localSettingsCard());
 
       const runtimes = await call('local_runtimes');
       if (stale()) return;
@@ -369,10 +418,13 @@ reg({
                 }
                 for (const m of models) {
                   const warn = await call('local_size_warning', { model: m.name }).catch(() => null);
+                  const facts = el('div', { class: 'hint' });
                   list.append(el('div', { class: `localrow ${warn ? 'risky' : ''}` },
-                    el('div', {},
+                    el('div', { class: 'grow' },
                       el('div', { class: 'path', text: m.name }),
-                      warn ? el('div', { class: 'note warn', text: warn }) : null),
+                      warn ? el('div', { class: 'note warn', text: warn }) : null,
+                      facts),
+                    el('button', { class: 'btn xs ghost', text: 'Details', onclick: () => localFacts(rt.id, m.name, facts) }),
                     el('button', {
                       class: 'btn xs', text: 'Use',
                       onclick: async () => {

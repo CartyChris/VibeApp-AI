@@ -38,6 +38,9 @@ pub mod swarm;
 pub mod stack;
 pub mod staging;
 pub mod state;
+pub mod spend;
+pub mod goals;
+pub mod trace;
 pub mod review;
 pub mod runner;
 pub mod vault;
@@ -69,12 +72,35 @@ fn get_settings(s: State<AppState>) -> Settings {
 }
 
 #[tauri::command]
-fn set_settings(s: State<AppState>, next: Settings) -> R<()> {
+fn set_settings(s: State<AppState>, mut next: Settings) -> R<()> {
+    let mut g = s.settings.lock().map_err(|_| "Settings are busy. Try again.")?;
+    // The running total is the app's, not the form's: a window that loaded it
+    // a minute ago would otherwise wind the spend limit back.
+    next.session_cost = g.session_cost;
     e(state::save_settings(&next))?;
-    if let Ok(mut g) = s.settings.lock() {
-        *g = next;
-    }
+    apply_settings(&next);
+    *g = next;
     Ok(())
+}
+
+/// Hand the settings that other modules act on to those modules.
+fn apply_settings(s: &Settings) {
+    spend::sync(s.session_cost, s.budget_usd);
+    local::configure(local::Config {
+        ctx: s.local_ctx,
+        keep_minutes: s.local_keep_minutes,
+        temperature: s.local_temperature,
+        allow_large: s.local_allow_large,
+    });
+}
+
+/// Why this model cannot be called right now, if the spending limit says so.
+fn over_budget(model: &str, route: &str) -> R<()> {
+    let free = catalog::lookup_cached(model).is_some_and(|c| c.is_free());
+    match spend::refuse(!free && !providers::is_local(route)) {
+        Some(why) => Err(why),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -237,7 +263,9 @@ fn project_save(p: project::Project) -> R<()> {
 
 #[tauri::command]
 fn project_delete(id: String) -> R<()> {
-    e(project::delete(&id))
+    e(project::delete(&id))?;
+    trace::forget(&id);
+    Ok(())
 }
 
 #[tauri::command]
@@ -645,17 +673,37 @@ async fn run_tool_calls(
             }
         }
         deltas.send("status", format!("Calling {label}…"));
+        let span = trace::start(&label, "tool", 0);
+        // The answer itself is not kept: it can hold anything the tool can see.
+        let finish = |err: Option<&str>| trace::end(span, trace::Outcome {
+            error: err.map(|e| e.to_string()), ..Default::default()
+        });
         if server.transport == "builtin" {
             match builtin_tools::call(http, &c.name, &args, &project::live_dir(pid)).await {
-                Ok(text) => report(mcp::clip(&text, per_call)),
-                Err(e) => report(format!("The call failed: {}", mcp::clip(&e.to_string(), 2_000))),
+                Ok(text) => {
+                    finish(None);
+                    report(mcp::clip(&text, per_call))
+                }
+                Err(e) => {
+                    finish(Some("The call failed."));
+                    report(format!("The call failed: {}", mcp::clip(&e.to_string(), 2_000)))
+                }
             }
             continue;
         }
         match mcp::call_tool(&server, &c.name, args).await {
-            Ok((text, false)) => report(mcp::clip(&text, per_call)),
-            Ok((text, true)) => report(format!("The tool reported an error:\n{}", mcp::clip(&text, per_call))),
-            Err(e) => report(format!("The call failed: {}", mcp::clip(&e.to_string(), 2_000))),
+            Ok((text, false)) => {
+                finish(None);
+                report(mcp::clip(&text, per_call))
+            }
+            Ok((text, true)) => {
+                finish(Some("The tool reported an error."));
+                report(format!("The tool reported an error:\n{}", mcp::clip(&text, per_call)))
+            }
+            Err(e) => {
+                finish(Some("The call failed."));
+                report(format!("The call failed: {}", mcp::clip(&e.to_string(), 2_000)))
+            }
         }
     }
     out
@@ -706,65 +754,41 @@ fn build_turn(
 
     let map = agent::repo_map(&files);
     let memory = agent::memory_block(&project::read_memory(pid));
-    // A remade app carries what is known about the original. It rarely
-    // changes, so it sits with the other stable parts for prompt caching.
+    // A remade app carries what is known about the original.
     let port_brief = port::prompt_block(&port::read_brief(pid), (budget / 6).max(4_000));
     let source = agent::build_context_focused(&files, &entry, budget, focus);
 
-    // Order matters for prompt caching: the parts that rarely change come
-    // first, so a provider that caches a prefix keeps hitting it.
-    let mut context = map.clone();
-    if !memory.is_empty() {
-        context.push('\n');
-        context.push_str(&memory);
+    // The project, most stable part first, for the planner's separate prompt.
+    let mut context = String::new();
+    for part in [&port_brief, &memory, &map, &source] {
+        if !part.is_empty() {
+            context.push_str(part);
+            context.push('\n');
+        }
     }
-    if !port_brief.is_empty() {
-        context.push('\n');
-        context.push_str(&port_brief);
-    }
-    context.push('\n');
-    context.push_str(&source);
 
     let stack_sel: stack::Selection = serde_json::from_value(proj.stack.clone()).unwrap_or_default();
     let stack_txt = stack::prompt_fragment(&stack_sel);
 
+    // Order is the prompt cache. Everything up to CACHE_SPLIT is the same on
+    // every turn of this project, so it is paid for once; everything after it
+    // changes as the project and the request do.
+    let small = card.is_some_and(|c| providers::is_local(&c.route) && c.context > 0 && c.context <= 16_384);
     let mut system = match kind {
-        TurnKind::Plan => agent::plan_prompt(&context, &stack_txt),
-        TurnKind::Advisor => agent::advisor_prompt(&context, &stack_txt),
+        TurnKind::Plan => agent::plan_prompt("", &stack_txt),
+        TurnKind::Advisor => agent::advisor_prompt("", &stack_txt),
         TurnKind::Build => {
-            let mut p = agent::system_prompt(&proj.kind, &device, &context);
+            let mut p = if small {
+                agent::compact_prompt(&proj.kind, &device, "")
+            } else {
+                agent::system_prompt(&proj.kind, &device, "")
+            };
             if !stack_txt.is_empty() {
-                p.push_str("\n\n");
                 p.push_str(&stack_txt);
             }
             p
         }
     };
-    let mut skill_names = Vec::new();
-    let mut skill_chars = 0;
-    let mut rail_chars = 0;
-    if kind == TurnKind::Build {
-        // Skills relevant to *this* request, not all of them: a pile of
-        // half-relevant instructions is worse than none, because the model
-        // starts following the loudest document instead of the user.
-        let all = skills::list();
-        let picked = skills::relevant(&all, focus, &proj.kind);
-        skill_names = picked.iter().map(|s| s.name.clone()).collect();
-        let block = skills::prompt_block(&picked);
-        if !block.is_empty() {
-            skill_chars = block.len();
-            system.push_str("\n\n");
-            system.push_str(&block);
-        }
-        // A settled pattern of requests informs the turn. `guardrails` stays
-        // silent until there is real signal.
-        let rails = suggest::guardrails(&suggest::traces(pid));
-        if !rails.is_empty() {
-            rail_chars = rails.len();
-            system.push_str("\n\n");
-            system.push_str(&rails);
-        }
-    }
     // An engine project: its conventions, and what the user can run here.
     let mut engine_chars = 0;
     if engines::is_engine_kind(&proj.kind) {
@@ -794,10 +818,40 @@ fn build_turn(
             system.push_str(&block);
         }
     }
-    if !extra.trim().is_empty() {
-        system.push_str("\n\n# Additional direction\n");
-        system.push_str(extra.trim());
+
+    system.push_str(providers::CACHE_SPLIT);
+    let mut skill_names = Vec::new();
+    let mut skill_chars = 0;
+    let mut rail_chars = 0;
+    if kind == TurnKind::Build {
+        // Skills relevant to *this* request, not all of them: a pile of
+        // half-relevant instructions is worse than none, because the model
+        // starts following the loudest document instead of the user.
+        let all = skills::list();
+        let picked = skills::relevant(&all, focus, &proj.kind);
+        skill_names = picked.iter().map(|s| s.name.clone()).collect();
+        let block = skills::prompt_block(&picked);
+        if !block.is_empty() {
+            skill_chars = block.len();
+            system.push_str(&block);
+            system.push_str("\n\n");
+        }
+        // A settled pattern of requests informs the turn. `guardrails` stays
+        // silent until there is real signal.
+        let rails = suggest::guardrails(&suggest::traces(pid));
+        if !rails.is_empty() {
+            rail_chars = rails.len();
+            system.push_str(&rails);
+            system.push_str("\n\n");
+        }
     }
+    if !extra.trim().is_empty() {
+        system.push_str("# Additional direction\n");
+        system.push_str(extra.trim());
+        system.push_str("\n\n");
+    }
+    // Source last: it is what gives way when a model's window is too small.
+    system.push_str(&context);
 
     let known = map.len() + memory.len() + port_brief.len() + source.len() + stack_txt.len() + skill_chars + rail_chars
         + tool_chars + engine_chars + extra.trim().len();
@@ -848,6 +902,9 @@ async fn chat_send(
         .map(|d| format!("{} — {}×{}pt @{}x, portrait and landscape", d.name, d.w, d.h, d.scale))
         .unwrap_or_else(|| "iPhone, portrait and landscape".into());
 
+    // A local model's window decides how much of the project it is sent.
+    local::prepare(&s.http, &req.route, &req.model).await;
+
     // Capability lookup drives the context budget, the vision guard and the
     // output ceiling, so resolve it before building anything.
     let card = catalog::lookup_cached(&req.model);
@@ -868,7 +925,8 @@ async fn chat_send(
 
     // Log what was asked and by whom. This comes before the prompt is built so
     // the guardrails see it.
-    if !focus.trim().is_empty() && !read_only {
+    // A goal brief is the app talking, not the user: it teaches nothing.
+    if !focus.trim().is_empty() && !read_only && req.origin != "goal" {
         let _ = suggest::record(&req.project_id, &focus, &req.origin);
     }
     let kind = if req.plan {
@@ -967,18 +1025,10 @@ async fn chat_send(
     // ---- normal model path -------------------------------------------------
     // A spend ceiling the user set is enforced before the request goes out, not
     // after the money is gone. Zero means no ceiling, which is the default.
-    let (verify_output, saved_mode) = match s.settings.lock() {
-        Ok(g) => {
-            if g.budget_usd > 0.0 && g.session_cost >= g.budget_usd {
-                return Err(format!(
-                    "Session spend limit reached — ${:.2} of ${:.2}. Raise the limit in \
-                     Settings, or reset the session total in the Usage panel.",
-                    g.session_cost, g.budget_usd
-                ));
-            }
-            (g.verify_output, g.apply_mode.clone())
-        }
-        Err(_) => (true, "live".to_string()),
+    over_budget(&req.model, &req.route)?;
+    let (verify_output, saved_mode, local_handoff) = match s.settings.lock() {
+        Ok(g) => (g.verify_output, g.apply_mode.clone(), g.local_handoff),
+        Err(_) => (true, "live".to_string(), false),
     };
     // The request may override the saved default for a single turn, but work
     // always lands where the user can see it. See `effective_mode`.
@@ -1037,7 +1087,7 @@ async fn chat_send(
         Ok(g) => g.plan_model.clone(),
         Err(_) => String::new(),
     };
-    let planner_system = agent::plan_prompt(&context, &stack_txt);
+    let planner_system = agent::plan_prompt(&format!("{}{context}", providers::CACHE_SPLIT), &stack_txt);
     let live_mode = apply_mode == "live" && auto_apply;
     let mode_for_task = apply_mode.clone();
     let ask_text = focus.clone();
@@ -1055,19 +1105,27 @@ async fn chat_send(
     } else {
         staging::Mark::default()
     };
-    let handoff_chain = req.handoff.clone();
+    let mut handoff_chain = req.handoff.clone();
+    if providers::is_local(&req.route) && !local_handoff {
+        // Someone running a model on their own machine has not agreed to send
+        // the project elsewhere because it stumbled.
+        handoff_chain.retain(|m| m.starts_with("local/"));
+    }
     let resume_from = req.resume_from.clone();
     // Room for tool results in one round: a quarter of what the model's window
     // allows for context, shared by that round's calls.
     let tool_budget = agent::context_budget(card.as_ref().map(|c| c.context).unwrap_or(0)) / 4;
 
-    tauri::async_runtime::spawn(async move {
+    let (trace_id, trace_title, trace_project) = (sid.clone(), focus.clone(), pid.clone());
+    let turn = async move {
+        let mut msgs = msgs;
         let deltas = stream_deltas(&app2, &sid);
         // Everything the previous model wrote, so generation picks up exactly
         // where it stopped instead of starting the file again.
         let mut full = resume_from;
         let mut images: Vec<String> = Vec::new();
         let mut usage = providers::TokenUsage::default();
+        let mut cost = 0.0f64;
         let mut continuations = 0u32;
         let mut finish = String::new();
         let mut fatal: Option<String> = None;
@@ -1095,14 +1153,8 @@ async fn chat_send(
             && plan_model != model_id && !cancel.load(Ordering::Relaxed)
         {
             let pcard = catalog::lookup_cached(&plan_model);
-            let proute =
-                pcard.as_ref().map(|c| c.route.clone()).unwrap_or_else(|| "openrouter".into());
-            let pkey = if providers::is_local(&proute) {
-                String::new()
-            } else {
-                let p = if proute == "openrouter" { "openrouter" } else { proute.as_str() };
-                vault::get_key(p).unwrap_or_default()
-            };
+            let proute = catalog::route_for(&plan_model, pcard.as_ref());
+            let pkey = key_for(&proute).unwrap_or_default();
             if !pkey.is_empty() || providers::is_local(&proute) {
                 let popts = ChatOptions {
                     model: plan_model.clone(),
@@ -1114,7 +1166,7 @@ async fn chat_send(
                 };
                 deltas.send("status", format!("Planning with {plan_model}…"));
                 let mut plan = String::new();
-                let res = providers::stream_chat_resilient(
+                let res = trace::step("plan", providers::stream_chat_resilient(
                     &http, &pkey, &msgs, &popts, cancel.clone(), |c| match c {
                         Chunk::Text(t) => {
                             plan.push_str(&t);
@@ -1125,26 +1177,29 @@ async fn chat_send(
                         }
                         _ => {}
                     },
-                )
+                ))
                 .await;
 
                 match res {
                     Ok(st) => {
-                        usage.prompt_tokens += st.usage.prompt_tokens;
-                        usage.completion_tokens += st.usage.completion_tokens;
-                        if let Some(c) = catalog::lookup_cached(&plan_model) {
-                            plan_cost = c.estimate(
-                                st.usage.prompt_tokens, st.usage.completion_tokens);
-                        }
+                        usage.add(&st.usage);
+                        plan_cost = st.cost;
+                        cost += st.cost;
                         if !plan.trim().is_empty() {
                             models_used.insert(0, plan_model.clone());
-                            opts.system.push_str(
+                            // Beside the request rather than in the system
+                            // prompt, which stays the same and stays cached.
+                            let ask = match msgs.last_mut() {
+                                Some(m) => &mut m.content,
+                                None => &mut opts.system,
+                            };
+                            ask.push_str(
                                 "\n\n# The plan for this turn\n\nA planning pass already worked \
                                  this out. Execute it. If a step turns out to be wrong once you \
                                  see the code, say so in one line and do the right thing instead \
                                  — the plan is direction, not a contract.\n\n",
                             );
-                            opts.system.push_str(plan.trim());
+                            ask.push_str(plan.trim());
                             plan_out = plan;
                         }
                     }
@@ -1253,12 +1308,34 @@ async fn chat_send(
 
             match res {
                 Ok(st) => {
-                    if st.usage.prompt_tokens > 0 { usage.prompt_tokens += st.usage.prompt_tokens; }
-                    if st.usage.completion_tokens > 0 { usage.completion_tokens += st.usage.completion_tokens; }
+                    usage.add(&st.usage);
+                    cost += st.cost;
                     finish = st.finish_reason.clone().unwrap_or_default();
+                    let stopped = cancel.load(Ordering::Relaxed);
 
                     let unterminated = agent::has_open_block(&full);
                     let needs_more = st.truncated() || unterminated;
+
+                    // Stop means stop. Falling through offered the unfinished
+                    // reply to every model in the handoff chain in turn.
+                    if stopped && needs_more {
+                        break;
+                    }
+
+                    // A reply with nothing in it is not a finished turn. Models
+                    // that decline answer this way, with a success status.
+                    if !stopped && !needs_more && full.trim().is_empty() && images.is_empty() {
+                        let why = if finish == "refusal" { "declined this request" } else { "sent an empty reply" };
+                        if let Some((next, next_key)) = next_usable(&mut chain) {
+                            deltas.send("status", format!("{} {why} — handing off to {next}.", opts.model));
+                            opts = retarget(&opts, &next);
+                            key = next_key;
+                            models_used.push(next);
+                            continue;
+                        }
+                        fatal = Some(format!("{} {why}. Reword it, or try another model.", opts.model));
+                        break;
+                    }
 
                     if needs_more
                         && continuations < agent::MAX_CONTINUATIONS
@@ -1505,41 +1582,24 @@ async fn chat_send(
         }
         let applied = applied;
 
-        // Fall back to a character estimate when the provider omits usage.
-        if usage.prompt_tokens == 0 {
-            usage.prompt_tokens =
-                (msgs.iter().map(|m| m.content.len()).sum::<usize>() as u64 + opts.system.len() as u64) / 4;
-        }
-        if usage.completion_tokens == 0 {
-            usage.completion_tokens = (full.len() as u64) / 4;
-        }
-
-        // Price from the live cache too, so models outside the seed still
-        // report a real cost rather than silently showing $0.
-        let cost = catalog::lookup_cached(&model_id)
-            .map(|m| m.estimate(usage.prompt_tokens, usage.completion_tokens))
-            .unwrap_or(0.0);
-
         if let Some(st) = app2.try_state::<AppState>() {
-            st.record_usage(UsageEvent {
-                at: project::now(),
-                kind: "chat".into(),
-                model: model_id.clone(),
-                prompt_tokens: usage.prompt_tokens,
-                completion_tokens: usage.completion_tokens,
-                cost_usd: cost,
-                project: Some(pid.clone()),
-            });
-            if let Ok(mut g) = st.settings.lock() {
-                g.session_cost += cost;
-                let snap = g.clone();
-                drop(g);
-                let _ = state::save_settings(&snap);
-            }
             if let Ok(mut c) = st.cancels.lock() {
                 c.remove(&sid);
             }
         }
+
+        // What actually happened, decided here and not by the model.
+        let outcome = if cancel.load(Ordering::Relaxed) {
+            ("stopped".to_string(), String::new())
+        } else if let Some(why) = &fatal {
+            ("failed".to_string(), why.clone())
+        } else if incomplete {
+            ("failed".to_string(), "The reply was never finished.".to_string())
+        } else if !applied.errors.is_empty() {
+            ("failed".to_string(), applied.errors.join("\n"))
+        } else {
+            ("done".to_string(), String::new())
+        };
 
         deltas.finish();
         let _ = app2.emit(
@@ -1567,6 +1627,10 @@ async fn chat_send(
                 history: staging::state(&pid),
             },
         );
+        outcome
+    };
+    tauri::async_runtime::spawn(async move {
+        trace::run(&trace_id, "chat", &trace_title, &trace_project, turn).await;
     });
 
     Ok(stream_id)
@@ -1632,8 +1696,13 @@ async fn review_start(
 
     let http = s.http.clone();
     let sid = stream_id.clone();
+    let (tid, tpid, title) = (
+        stream_id.clone(),
+        project_id.clone(),
+        if focus.trim().is_empty() { "Review this project".to_string() } else { focus.clone() },
+    );
 
-    tauri::async_runtime::spawn(async move {
+    let work = async move {
         let jobs = models.into_iter().map(|model| {
             // Each reviewer gets a context sized to its own window, so a small
             // model is not handed a payload it must refuse.
@@ -1691,9 +1760,7 @@ async fn review_start(
         for (model, res) in results {
             match res {
                 Ok((text, st)) => {
-                    cost += catalog::lookup_cached(&model)
-                        .map(|m| m.estimate(st.usage.prompt_tokens, st.usage.completion_tokens))
-                        .unwrap_or(0.0);
+                    cost += st.cost;
                     lists.push(review::parse_findings(&text, &model));
                     answered.push(model);
                 }
@@ -1719,6 +1786,10 @@ async fn review_start(
                 cost,
             },
         );
+        (if ok { "done" } else { "failed" }.to_string(), String::new())
+    };
+    tauri::async_runtime::spawn(async move {
+        trace::run(&tid, "review", &title, &tpid, work).await;
     });
 
     Ok(stream_id)
@@ -1961,14 +2032,9 @@ async fn arena_run(
     if models.len() < 2 || models.len() > arena::MAX_ENTRIES {
         return Err(format!("Pick between 2 and {} models.", arena::MAX_ENTRIES));
     }
-    // Same ceiling as an ordinary turn, because this spends the same money.
-    if let Ok(g) = s.settings.lock() {
-        if g.budget_usd > 0.0 && g.session_cost >= g.budget_usd {
-            return Err(format!(
-                "Session spend limit reached — ${:.2} of ${:.2}.",
-                g.session_cost, g.budget_usd
-            ));
-        }
+    // Each call is held to the spending limit too; saying so now is kinder.
+    for m in &models {
+        over_budget(m, &catalog::route_for(m, catalog::lookup_cached(m).as_ref()))?;
     }
     let run_id = uuid::Uuid::new_v4().simple().to_string();
     let run = e(arena::begin(&id, &run_id, &request, &models))?;
@@ -1976,8 +2042,9 @@ async fn arena_run(
     let proj = project::load(&id).unwrap_or_default();
     let http = s.http.clone();
     let rid = run_id.clone();
+    let (tid, tpid, title) = (run_id.clone(), id.clone(), request.clone());
 
-    tauri::async_runtime::spawn(async move {
+    let work = async move {
         let jobs = run.slots.clone().into_iter().map(|slot| {
             let (app, http, id, proj, request, rid) =
                 (app.clone(), http.clone(), id.clone(), proj.clone(), request.clone(), rid.clone());
@@ -2034,10 +2101,7 @@ async fn arena_run(
                 slot.ms = started.elapsed().as_millis() as u64;
                 slot.prompt_tokens = driven.usage.prompt_tokens;
                 slot.completion_tokens = driven.usage.completion_tokens;
-                slot.cost = card
-                    .as_ref()
-                    .map(|c| c.estimate(driven.usage.prompt_tokens, driven.usage.completion_tokens))
-                    .unwrap_or(0.0);
+                slot.cost = driven.cost;
                 if let Some(err) = &driven.error {
                     slot.error = short_err(&err.to_string());
                 } else if driven.unfinished() {
@@ -2064,27 +2128,12 @@ async fn arena_run(
         let slots = futures_util::future::join_all(jobs).await;
         let finished = arena::Run { slots, ..run };
         let _ = arena::save(&id, &finished);
-        let total: f64 = finished.slots.iter().map(|x| x.cost).sum();
-        if let Some(st) = app.try_state::<AppState>() {
-            for x in &finished.slots {
-                st.record_usage(UsageEvent {
-                    at: project::now(),
-                    kind: "arena".into(),
-                    model: x.model.clone(),
-                    prompt_tokens: x.prompt_tokens,
-                    completion_tokens: x.completion_tokens,
-                    cost_usd: x.cost,
-                    project: Some(id.clone()),
-                });
-            }
-            if let Ok(mut g) = st.settings.lock() {
-                g.session_cost += total;
-                let snap = g.clone();
-                drop(g);
-                let _ = state::save_settings(&snap);
-            }
-        }
+        let any = finished.slots.iter().any(|x| x.status == "done");
         let _ = app.emit("arena:done", ArenaDone { run: finished });
+        (if any { "done" } else { "failed" }.to_string(), String::new())
+    };
+    tauri::async_runtime::spawn(async move {
+        trace::run(&tid, "arena", &title, &tpid, work).await;
     });
     Ok(run_id)
 }
@@ -2137,15 +2186,229 @@ async fn local_models(s: State<'_, AppState>, runtime: String) -> R<Vec<catalog:
 /// Total physical RAM in GB, for the size warning next to a local model.
 #[tauri::command]
 fn machine_ram_gb() -> f32 {
-    // sysctl is present on every macOS; a failure just means no warning.
-    std::process::Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|b| b as f32 / 1_073_741_824.0)
-        .unwrap_or(0.0)
+    local::ram_gb()
+}
+
+#[derive(Serialize)]
+struct LocalFacts {
+    #[serde(flatten)]
+    facts: local::Facts,
+    /// The window it will be run with.
+    window: u32,
+    /// Why it should not be loaded here, if it should not.
+    problem: Option<String>,
+}
+
+/// What a running server says about one model. Loads nothing.
+#[tauri::command]
+async fn local_facts(s: State<'_, AppState>, runtime: String, model: String) -> R<LocalFacts> {
+    let facts = local::facts(&s.http, &format!("local:{runtime}"), &model).await;
+    let ram = local::ram_gb();
+    let window = local::plan_window(&facts, local::config().ctx, ram);
+    local::remember_window(&format!("local/{runtime}/{model}"), window);
+    let problem = local::too_big(&facts, ram, false);
+    Ok(LocalFacts { facts, window, problem })
+}
+
+/// Free the memory a loaded model is using.
+#[tauri::command]
+async fn local_unload(s: State<'_, AppState>, runtime: String, model: String) -> R<()> {
+    local::unload(&s.http, &format!("local:{runtime}"), &model).await
+}
+
+// ---------------------------------------------------------------------------
+// Goals: long runs the app judges
+// ---------------------------------------------------------------------------
+
+/// A question for a model about a project, with a context sized to fit it.
+async fn ask_about(
+    s: &State<'_, AppState>,
+    kind: &str,
+    id: &str,
+    model: &str,
+    title: &str,
+    system: impl FnOnce(&str) -> String,
+    question: String,
+) -> R<String> {
+    let route = catalog::route_for(model, catalog::lookup_cached(model).as_ref());
+    if route == "cli" {
+        return Err("A command-line agent cannot do this. Pick a model from the list.".into());
+    }
+    let key = key_for(&route).ok_or_else(|| format!("No {route} key saved. Add one in the Keys panel."))?;
+    local::prepare(&s.http, &route, model).await;
+    let card = catalog::lookup_cached(model);
+    let files = turn_files(id);
+    let proj = project::load(id).unwrap_or_default();
+    let entry = if proj.entry.is_empty() { "index.html".to_string() } else { proj.entry };
+    let budget = agent::context_budget(card.as_ref().map(|c| c.context).unwrap_or(0));
+    let source = format!("{}\n{}", agent::repo_map(&files), agent::build_context_focused(&files, &entry, budget, &question));
+    let opts = ChatOptions {
+        model: model.to_string(),
+        route,
+        temperature: 0.2,
+        max_tokens: 0,
+        reasoning_effort: "medium".into(),
+        system: system(&source),
+    };
+    let msgs = [ChatMessage { role: "user".into(), content: question, images: vec![] }];
+    ask_once(kind, title, id, &s.http, &key, &msgs, &opts).await
+}
+
+#[tauri::command(async)]
+fn goals_get(id: String) -> goals::Book {
+    goals::load(&id)
+}
+
+/// Turn a request into a checkable list. Replaces any list already there.
+#[tauri::command]
+async fn goals_plan(s: State<'_, AppState>, id: String, request: String, model: String) -> R<goals::Book> {
+    if request.trim().is_empty() {
+        return Err("Say what should be built.".into());
+    }
+    let map = agent::repo_map(&turn_files(&id));
+    let text = ask_about(&s, "goals", &id, &model, &request, |_| goals::PLANNER.to_string(),
+        goals::plan_request(&request, &map)).await?;
+    let list = goals::parse_plan(&text);
+    if list.is_empty() {
+        return Err("The model did not return a usable list. Try again, or pick another model.".into());
+    }
+    let mut b = goals::Book { request, goals: list, ..Default::default() };
+    b.say("plan", format!("{} goals", b.goals.len()));
+    e(goals::save(&id, &b))?;
+    Ok(b)
+}
+
+#[tauri::command(async)]
+fn goals_edit(id: String, list: Vec<goals::Goal>) -> R<goals::Book> {
+    let mut b = goals::load(&id);
+    b.edit(list);
+    e(goals::save(&id, &b))?;
+    Ok(b)
+}
+
+#[derive(Serialize)]
+struct GoalBrief {
+    goal: u32,
+    title: String,
+    text: String,
+}
+
+/// The next job, or nothing if every goal passes or is stuck.
+#[tauri::command(async)]
+fn goals_brief(id: String) -> R<Option<GoalBrief>> {
+    let mut b = goals::load(&id);
+    let Some((goal, text)) = b.brief() else { return Ok(None) };
+    if b.checkpoints.is_empty() {
+        // Somewhere to return to if the very first attempt goes wrong.
+        if let Ok(m) = staging::mark(&id, "Before goals") {
+            b.keep(0, "Before the run", m);
+            e(goals::save(&id, &b))?;
+        }
+    }
+    let title = b.goals.iter().find(|g| g.id == goal).map(|g| g.title.clone()).unwrap_or_default();
+    Ok(Some(GoalBrief { goal, title, text }))
+}
+
+#[derive(Serialize)]
+struct GoalResult {
+    verdict: goals::Verdict,
+    book: goals::Book,
+    /// The files were put back to the last goal that passed.
+    restored: bool,
+}
+
+/// Decide whether an attempt worked, from what was observed.
+#[tauri::command]
+async fn goals_judge(
+    s: State<'_, AppState>,
+    id: String,
+    goal: u32,
+    evidence: goals::Evidence,
+    model: String,
+) -> R<GoalResult> {
+    let before = goals::load(&id);
+    let opinion = if evidence.failure().is_some() {
+        None
+    } else {
+        let known: Vec<u32> = before.goals.iter().filter(|g| g.passes && g.id != goal).map(|g| g.id).collect();
+        let text = ask_about(&s, "goals", &id, &model, "Check a goal", goals::judge_prompt,
+            goals::judge_request(&before, goal)).await?;
+        Some(goals::parse_opinion(&text, &known))
+    };
+    // Re-read: the user may have edited the list while the model was thinking.
+    let mut b = goals::load(&id);
+    let Some(verdict) = b.judge(goal, &evidence, opinion.as_ref()) else {
+        return Err("That goal is no longer on the list.".into());
+    };
+    let mut restored = false;
+    if verdict.passed {
+        let title = b.goals.iter().find(|g| g.id == goal).map(|g| g.title.clone()).unwrap_or_default();
+        if let Ok(m) = staging::mark(&id, &turn_label(&title)) {
+            b.keep(goal, &title, m);
+        }
+    } else if verdict.blocked {
+        // Three bad attempts would otherwise be what every later goal is
+        // built on. Undo brings them back.
+        if let Some(c) = b.checkpoints.last() {
+            restored = staging::rewind(&id, &c.mark).is_ok();
+        }
+        if restored {
+            b.say("restore", "Put the files back to the last goal that passed.");
+        }
+    }
+    e(goals::save(&id, &b))?;
+    Ok(GoalResult { verdict, book: b, restored })
+}
+
+/// Give a goal that is stuck, or one the user disagrees about, another go.
+#[tauri::command(async)]
+fn goals_retry(id: String, goal: u32) -> R<goals::Book> {
+    let mut b = goals::load(&id);
+    if let Some(g) = b.goals.iter_mut().find(|g| g.id == goal) {
+        g.attempts = 0;
+        g.passes = false;
+    }
+    e(goals::save(&id, &b))?;
+    Ok(b)
+}
+
+/// Put the files back to when a goal passed. Undo returns to the present.
+#[tauri::command(async)]
+fn goals_restore(id: String, index: usize) -> R<goals::Book> {
+    let mut b = goals::load(&id);
+    let Some(c) = b.checkpoints.get(index).cloned() else { return Err("That point is gone.".into()) };
+    e(staging::rewind(&id, &c.mark))?;
+    b.say("restore", format!("Went back to: {}", c.title));
+    e(goals::save(&id, &b))?;
+    Ok(b)
+}
+
+#[tauri::command(async)]
+fn goals_clear(id: String) -> R<()> {
+    e(goals::save(&id, &goals::Book::default()))
+}
+
+#[derive(Serialize)]
+struct TraceList {
+    runs: Vec<trace::Summary>,
+    metrics: trace::Metrics,
+}
+
+/// Recent runs, newest first. An empty project id lists every project's.
+#[tauri::command(async)]
+fn trace_list(project: String) -> TraceList {
+    let (runs, metrics) = trace::list(&project);
+    TraceList { runs, metrics }
+}
+
+#[tauri::command(async)]
+fn trace_get(id: String) -> Option<trace::Run> {
+    trace::get(&id)
+}
+
+#[tauri::command(async)]
+fn trace_clear() {
+    trace::clear();
 }
 
 /// Whether a local model is likely to exhaust this machine's memory.
@@ -3021,7 +3284,8 @@ async fn swarm_run(
         c.insert(run_id.clone(), cancel.clone());
     }
 
-    tauri::async_runtime::spawn(async move {
+    let (tid, tpid, title) = (run_id.clone(), project_id.clone(), request.clone());
+    let work = async move {
         let _ = staging::mark(&project_id, "Before swarm run");
 
         let mut applied = project::ApplyResult::default();
@@ -3054,6 +3318,8 @@ async fn swarm_run(
             // Each stage sees the project as it is *now*, so a later agent
             // reviews what an earlier one actually wrote.
             let files = context_files(&project_id);
+            let route = catalog::route_for(&agent.model, catalog::lookup_cached(&agent.model).as_ref());
+            local::prepare(&http, &route, &agent.model).await;
             let card = catalog::lookup_cached(&agent.model);
             let budget = agent::context_budget(card.as_ref().map(|c| c.context).unwrap_or(0));
             let entry =
@@ -3069,19 +3335,9 @@ async fn swarm_run(
             };
             let system = swarm::agent_prompt(agent, &handle, &base, &prior, plan.blind);
 
-            let route =
-                card.as_ref().map(|c| c.route.clone()).unwrap_or_else(|| "openrouter".into());
-            let key = if providers::is_local(&route) {
-                String::new()
-            } else {
-                let p = if route == "openrouter" { "openrouter" } else { route.as_str() };
-                match vault::get_key(p) {
-                    Some(k) => k,
-                    None => {
-                        fatal = Some(format!("No {p} key saved, needed by {}.", agent.name));
-                        break;
-                    }
-                }
+            let Some(key) = key_for(&route) else {
+                fatal = Some(format!("No {route} key saved, needed by {}.", agent.name));
+                break;
             };
 
             let opts = ChatOptions {
@@ -3112,11 +3368,11 @@ async fn swarm_run(
             tick_until_done(&deltas);
             // Driven to completion: a long file from a builder used to come back
             // unterminated, and was silently not applied.
-            let driven = runner::drive(
+            let driven = trace::step(&format!("{} ({})", agent.name, agent.role), runner::drive(
                 &http, &key, &msgs, &opts, cancel.clone(),
                 |paths| read_for_turn(&pid2, paths),
                 |t| deltas.send("text", t.to_string()),
-            )
+            ))
             .await;
             // Every chunk of this stage is out before its done, gate or error event.
             deltas.finish();
@@ -3125,9 +3381,7 @@ async fn swarm_run(
                 break;
             }
             let text = driven.text;
-            let stage_cost = catalog::lookup_cached(&agent.model)
-                .map(|c| c.estimate(driven.usage.prompt_tokens, driven.usage.completion_tokens))
-                .unwrap_or(0.0);
+            let stage_cost = driven.cost;
             total_cost += stage_cost;
 
             // Apply, but only for the roles that are allowed to write. This is
@@ -3205,13 +3459,12 @@ async fn swarm_run(
             if let Ok(mut c) = st.cancels.lock() {
                 c.remove(&rid);
             }
-            if let Ok(mut g) = st.settings.lock() {
-                g.session_cost += total_cost;
-                let snap = g.clone();
-                drop(g);
-                let _ = state::save_settings(&snap);
-            }
         }
+        let outcome = match &fatal {
+            _ if cancel.load(Ordering::Relaxed) => ("stopped".to_string(), String::new()),
+            Some(why) => ("failed".to_string(), why.clone()),
+            None => ("done".to_string(), String::new()),
+        };
 
         let _ = app.emit("swarm:done", SwarmDone {
             run: rid.clone(),
@@ -3223,6 +3476,10 @@ async fn swarm_run(
             cost: total_cost,
             history: staging::state(&project_id),
         });
+        outcome
+    };
+    tauri::async_runtime::spawn(async move {
+        trace::run(&tid, "swarm", &title, &tpid, work).await;
     });
 
     Ok(run_id)
@@ -3294,14 +3551,8 @@ async fn suggest_generate(
         .collect();
 
     let card = catalog::lookup_cached(&model);
-    let route = card.as_ref().map(|c| c.route.clone()).unwrap_or_else(|| "openrouter".into());
-    let key = if providers::is_local(&route) {
-        String::new()
-    } else {
-        let provider = if route == "openrouter" { "openrouter" } else { route.as_str() };
-        vault::get_key(provider)
-            .ok_or_else(|| format!("No {provider} key saved. Add one in the Keys panel."))?
-    };
+    let route = catalog::route_for(&model, card.as_ref());
+    let key = key_for(&route).ok_or_else(|| format!("No {route} key saved. Add one in the Keys panel."))?;
 
     // A small slice of source is enough to be specific without paying to
     // resend the whole project just for six ideas.
@@ -3327,16 +3578,7 @@ async fn suggest_generate(
         images: vec![],
     }];
 
-    let http = s.http.clone();
-    let mut text = String::new();
-    let cancel = Arc::new(AtomicBool::new(false));
-    providers::stream_chat_resilient(&http, &key, &msgs, &opts, cancel, |c| {
-        if let Chunk::Text(t) = c {
-            text.push_str(&t);
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let text = ask_once("suggest", &proj.name, &id, &s.http, &key, &msgs, &opts).await?;
 
     let page = suggest::parse_suggestions(&text);
     if page.is_empty() {
@@ -3493,14 +3735,8 @@ async fn skill_convert(
     model: String,
 ) -> R<skills::Skill> {
     let card = catalog::lookup_cached(&model);
-    let route = card.as_ref().map(|c| c.route.clone()).unwrap_or_else(|| "openrouter".into());
-    let key = if providers::is_local(&route) {
-        String::new()
-    } else {
-        let provider = if route == "openrouter" { "openrouter" } else { route.as_str() };
-        vault::get_key(provider)
-            .ok_or_else(|| format!("No {provider} key saved. Add one in the Keys panel."))?
-    };
+    let route = catalog::route_for(&model, card.as_ref());
+    let key = key_for(&route).ok_or_else(|| format!("No {route} key saved. Add one in the Keys panel."))?;
 
     let opts = ChatOptions {
         model: model.clone(),
@@ -3518,16 +3754,7 @@ async fn skill_convert(
         images: vec![],
     }];
 
-    let http = s.http.clone();
-    let mut text = String::new();
-    let cancel = Arc::new(AtomicBool::new(false));
-    providers::stream_chat_resilient(&http, &key, &msgs, &opts, cancel, |c| {
-        if let Chunk::Text(t) = c {
-            text.push_str(&t);
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let text = ask_once("skill", &draft.name, "", &s.http, &key, &msgs, &opts).await?;
 
     let trimmed = text.trim();
     if trimmed == "SKIP" || trimmed.is_empty() {
@@ -3563,6 +3790,31 @@ fn turn_label(ask: &str) -> String {
     } else {
         short
     }
+}
+
+/// One question, one answer: the small jobs that are not a chat turn.
+async fn ask_once(
+    kind: &str,
+    title: &str,
+    project: &str,
+    http: &reqwest::Client,
+    key: &str,
+    msgs: &[ChatMessage],
+    opts: &ChatOptions,
+) -> R<String> {
+    trace::small(kind, title, project, async {
+        let mut text = String::new();
+        let cancel = Arc::new(AtomicBool::new(false));
+        providers::stream_chat_resilient(http, key, msgs, opts, cancel, |c| {
+            if let Chunk::Text(t) = c {
+                text.push_str(&t);
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(text)
+    })
+    .await
 }
 
 /// The credential for a route. A local runtime takes none, and is never sent one.
@@ -3651,6 +3903,8 @@ async fn image_generate(
         completion_tokens: 0,
         cost_usd: 0.0,
         project: None,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
     });
     Ok(out)
 }
@@ -3673,6 +3927,8 @@ async fn audio_generate(
         completion_tokens: 0,
         cost_usd: 0.0,
         project: None,
+        cached_tokens: 0,
+        reasoning_tokens: 0,
     });
     Ok(out)
 }
@@ -3809,6 +4065,7 @@ fn usage_clear(s: State<AppState>) -> R<()> {
         g.session_cost = 0.0;
         let snap = g.clone();
         drop(g);
+        spend::sync(0.0, snap.budget_usd);
         e(state::save_settings(&snap))?;
     }
     Ok(())
@@ -3841,6 +4098,33 @@ pub fn run() {
         })
         .setup(|app| {
             let _ = state::ensure_dirs();
+            if let Some(st) = app.try_state::<AppState>() {
+                if let Ok(g) = st.settings.lock() {
+                    apply_settings(&g);
+                }
+            }
+            // Every model call reports here once, from wherever it was made.
+            let handle = app.handle().clone();
+            spend::on_call(Box::new(move |c| {
+                let Some(st) = handle.try_state::<AppState>() else { return };
+                st.record_usage(UsageEvent {
+                    at: project::now(),
+                    kind: c.kind.clone(),
+                    model: c.model.to_string(),
+                    prompt_tokens: c.usage.prompt_tokens,
+                    completion_tokens: c.usage.completion_tokens,
+                    cost_usd: c.cost,
+                    project: (!c.project.is_empty()).then(|| c.project.clone()),
+                    cached_tokens: c.usage.cached_tokens,
+                    reasoning_tokens: c.usage.reasoning_tokens,
+                });
+                if c.cost > 0.0 {
+                    if let Ok(mut g) = st.settings.lock() {
+                        g.session_cost += c.cost;
+                        let _ = state::save_settings(&g);
+                    }
+                }
+            }));
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.show();
             }
@@ -3869,7 +4153,9 @@ pub fn run() {
             sandbox_park, sandbox_resume, sandboxes_reap,
             history_state, history_undo, history_redo, history_checkpoint,
             turn_recover, turn_discard,
-            local_runtimes, local_models, machine_ram_gb, local_size_warning,
+            local_runtimes, local_models, machine_ram_gb, local_size_warning, local_facts, local_unload,
+            goals_get, goals_plan, goals_edit, goals_brief, goals_judge, goals_retry, goals_restore, goals_clear,
+            trace_list, trace_get, trace_clear,
             custom_models_list, custom_model_add, custom_model_remove,
             skills_list, skill_save, skill_remove, skill_set_enabled, skills_preview,
             skill_read_file, skill_fetch_url, skill_convert,
@@ -3894,4 +4180,43 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running VibeApp AI");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prefix(b: &TurnBuild) -> String {
+        let i = b.system.find(providers::CACHE_SPLIT).expect("a prompt with no cacheable half");
+        b.system[..i].to_string()
+    }
+
+    #[test]
+    fn editing_the_project_does_not_throw_the_prompt_cache_away() {
+        let p = project::create("cache test", "game", "").unwrap();
+        let files = project::files_dir(&p.id);
+        let build = |ask: &str| build_turn(&p.id, &p, None, ask, TurnKind::Build, "be bold");
+        std::fs::write(files.join("index.html"), "<h1>one</h1>").unwrap();
+        let before = build("make it red");
+        std::fs::write(files.join("index.html"), "<h1>two</h1><script>function f(){}</script>").unwrap();
+        std::fs::write(files.join("new.js"), "export function g(){}").unwrap();
+        let after = build("add a score");
+        let _ = project::delete(&p.id);
+        assert!(after.system.contains("<h1>two</h1>") && after.system.contains("be bold"));
+        assert!(prefix(&before).len() > 4_500, "long enough for a provider to cache");
+        assert_eq!(prefix(&before), prefix(&after), "one changed byte here re-buys the whole prompt");
+        // The panel's account of the prompt still adds up.
+        assert_eq!(after.sections.iter().map(|s| s.chars).sum::<usize>(), after.system.len());
+    }
+
+    #[test]
+    fn a_small_local_window_gets_the_short_instructions() {
+        let p = project::create("small window", "web", "").unwrap();
+        let mut card = local::as_model_card("ollama", "Ollama", "qwen3:8b");
+        card.context = 8_192;
+        let small = build_turn(&p.id, &p, Some(&card), "hi", TurnKind::Build, "");
+        let full = build_turn(&p.id, &p, None, "hi", TurnKind::Build, "");
+        let _ = project::delete(&p.id);
+        assert!(prefix(&small).len() * 2 < prefix(&full).len());
+    }
 }

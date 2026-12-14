@@ -861,15 +861,16 @@ reg({
         el('div', { class: 'stat' }, el('div', { class: 'sv', text: tokens(tout) }), el('div', { class: 'sl', text: 'Tokens out' }))));
 
       body.append(el('div', { class: 'section-label', text: 'Budget guard' }));
-      const capInput = el('input', { class: 'field', type: 'number', min: '0', step: '1', value: S.budgetCap || 0, style: { width: '110px' } });
+      const cap = Number(S.settings.budget_usd) || 0;
+      const capInput = el('input', { class: 'field', type: 'number', min: '0', step: '1', value: cap, style: { width: '110px' } });
       body.append(el('div', { class: 'card' },
         el('div', { class: 'row' },
           el('div', { class: 'grow' },
             el('h4', { text: 'Stop when spend reaches' }),
-            el('p', { text: 'Set 0 for no cap. When the cap is hit, VibeApp switches the picker to Free Mode instead of spending more.' })),
+            el('p', { text: 'Set 0 for no cap. At the cap, paid calls are refused before they are sent (local and free models keep working), and the picker moves to a free model.' })),
           capInput,
-          el('button', { class: 'btn sm', text: 'Set', onclick: () => { S.budgetCap = parseFloat(capInput.value) || 0; ok(S.budgetCap ? `Cap set to ${money(S.budgetCap)}.` : 'Cap removed.'); } })),
-        S.budgetCap ? el('div', { class: 'bar' }, el('i', { style: { width: Math.min(100, total / S.budgetCap * 100) + '%' } })) : null));
+          el('button', { class: 'btn sm', text: 'Set', onclick: async () => { const v = Math.max(0, parseFloat(capInput.value) || 0); await saveSettings({ budget_usd: v }); ok(v ? `Cap set to ${money(v)}.` : 'Cap removed.'); } })),
+        cap ? el('div', { class: 'bar' }, el('i', { style: { width: Math.min(100, (S.settings.session_cost || 0) / cap * 100) + '%' } })) : null));
 
       body.append(el('div', { class: 'section-label', text: 'By model' }));
       const byModel = new Map();

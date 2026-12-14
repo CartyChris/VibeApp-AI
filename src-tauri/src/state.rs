@@ -160,6 +160,17 @@ pub struct Settings {
     /// "review" stages it for approval, "sandbox" previews it on a copy.
     #[serde(default = "live_mode")]
     pub apply_mode: String,
+    /// Context window for local models, in tokens. 0 chooses from this machine's memory.
+    pub local_ctx: u32,
+    /// Ceiling on temperature for local models; small ones invent names above it.
+    pub local_temperature: f32,
+    /// Minutes Ollama keeps a model in memory after a reply.
+    pub local_keep_minutes: u32,
+    /// Let a cloud model finish what a local one could not. Off, because it
+    /// sends a project the user chose to keep on their machine to someone else.
+    pub local_handoff: bool,
+    /// Load models that probably will not fit in memory.
+    pub local_allow_large: bool,
     pub onboarded: bool,
     /// The first-run Setup (engines, tools, languages) was shown or skipped.
     pub setup_seen: bool,
@@ -199,6 +210,11 @@ impl Default for Settings {
             verify_output: true,
             apply_mode: live_mode(),
             heal: heal_ask(),
+            local_ctx: 0,
+            local_temperature: 0.3,
+            local_keep_minutes: 10,
+            local_handoff: false,
+            local_allow_large: false,
             onboarded: false,
             setup_seen: false,
             app_store_ready_checks: true,
@@ -237,6 +253,12 @@ pub struct UsageEvent {
     pub completion_tokens: u64,
     pub cost_usd: f64,
     pub project: Option<String>,
+    /// Of the prompt tokens, how many came from the provider's cache.
+    #[serde(default)]
+    pub cached_tokens: u64,
+    /// Of the completion tokens, how many were thinking.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
 }
 
 pub struct AppState {

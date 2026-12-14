@@ -515,21 +515,74 @@ pub fn rename_file(id: &str, from: &str, to: &str) -> Result<()> {
 pub fn replace_in_file(id: &str, rel: &str, find: &str, to: &str) -> Result<()> {
     let p = safe_join(&files_dir(id), rel)?;
     let body = fs::read_to_string(&p).with_context(|| format!("reading {rel}"))?;
-    let n = body.matches(find).count();
-    match n {
-        0 => Err(anyhow!(
-            "{rel}: the text to replace was not found. Quote it exactly as it appears, \
-             including whitespace."
-        )),
-        1 => {
-            fs::write(&p, body.replacen(find, to, 1))?;
-            Ok(())
+    let next = replace_once(&body, find, to).map_err(|e| anyhow!("{rel}: {e}"))?;
+    fs::write(&p, next)?;
+    Ok(())
+}
+
+fn leading_ws(s: &str) -> &str {
+    &s[..s.len() - s.trim_start().len()]
+}
+
+/// Replace the one place `find` occurs.
+///
+/// Exact first. Failing that, line by line with the whitespace at each end of
+/// a line ignored, because that is how models, small ones above all, misquote
+/// code: the indentation is off, or a trailing space is gone. The words still
+/// have to match, and still exactly once. `to` is re-indented to where the
+/// match really sits.
+pub fn replace_once(body: &str, find: &str, to: &str) -> std::result::Result<String, String> {
+    match body.matches(find).count() {
+        1 => return Ok(body.replacen(find, to, 1)),
+        n if n > 1 => {
+            return Err(format!(
+                "that text appears {n} times — the edit is ambiguous. \
+                 Include a few more surrounding lines so the anchor is unique."
+            ))
         }
-        _ => Err(anyhow!(
-            "{rel}: that text appears {n} times — the edit is ambiguous. \
-             Include a few more surrounding lines so the anchor is unique."
-        )),
+        _ => {}
     }
+    let not_found = || "the text to replace was not found. Quote it exactly as it appears, including whitespace.".to_string();
+    let want: Vec<&str> = find.lines().collect();
+    let first = want.iter().position(|l| !l.trim().is_empty()).ok_or_else(not_found)?;
+    let last = want.iter().rposition(|l| !l.trim().is_empty()).ok_or_else(not_found)?;
+    let want = &want[first..=last];
+
+    // Byte offset of every line start, so a match maps back onto the file.
+    let mut starts = vec![0];
+    starts.extend(body.match_indices('\n').map(|(i, _)| i + 1));
+    let lines: Vec<&str> = body.split('\n').collect();
+    let hits: Vec<usize> = (0..lines.len().saturating_sub(want.len() - 1))
+        .filter(|&i| want.iter().enumerate().all(|(k, w)| lines[i + k].trim() == w.trim()))
+        .collect();
+    let at = match hits.as_slice() {
+        [one] => *one,
+        [] => return Err(not_found()),
+        many => {
+            return Err(format!(
+                "that text appears {} times — the edit is ambiguous. Include a few more \
+                 surrounding lines so the anchor is unique.",
+                many.len()
+            ))
+        }
+    };
+    let end_line = at + want.len() - 1;
+    let from = starts[at];
+    let upto = starts[end_line] + lines[end_line].trim_end_matches('\r').len();
+
+    let (had, has) = (leading_ws(want[0]), leading_ws(lines[at]));
+    let moved: Vec<String> = to
+        .lines()
+        .map(|l| match l.strip_prefix(had) {
+            Some(rest) if !l.trim().is_empty() => format!("{has}{rest}"),
+            _ => l.to_string(),
+        })
+        .collect();
+    let mut out = String::with_capacity(body.len() + to.len());
+    out.push_str(&body[..from]);
+    out.push_str(&moved.join("\n"));
+    out.push_str(&body[upto..]);
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1224,6 +1277,36 @@ pub fn export_zip(id: &str, dst: &Path) -> Result<u64> {
     }
     w.finish()?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::replace_once;
+
+    #[test]
+    fn an_exact_anchor_is_replaced_once() {
+        assert_eq!(replace_once("a b c", "b", "X").unwrap(), "a X c");
+        assert!(replace_once("b b", "b", "X").unwrap_err().contains("2 times"));
+    }
+
+    #[test]
+    fn a_misindented_anchor_still_lands_and_keeps_the_files_indentation() {
+        let body = "function f() {\n    if (a) {\n        go();  \n    }\n}\n";
+        let find = "if (a) {\n  go();\n}";
+        let to = "if (a) {\n  stop();\n}";
+        assert_eq!(replace_once(body, find, to).unwrap(),
+            "function f() {\n    if (a) {\n      stop();\n    }\n}\n");
+    }
+
+    #[test]
+    fn tolerance_never_turns_into_guessing() {
+        let body = "  x = 1;\n  y = 2;\n  x = 1;\n";
+        assert!(replace_once(body, "x = 1;", "z").unwrap_err().contains("2 times"));
+        assert_eq!(replace_once(body, "y = 2; ", "z").unwrap(), "  x = 1;\n  z\n  x = 1;\n");
+        assert!(replace_once(body, "  x = 1; \n", "z").unwrap_err().contains("2 times"));
+        assert!(replace_once(body, "x = 2;", "z").unwrap_err().contains("not found"), "words must match");
+        assert!(replace_once(body, "\n\n", "z").is_err());
+    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@ import { $, $$, el, clear, call, guard, ok, err, toast, listen, dialog, md, esc,
          askConfirm, askText, askChoice} from './api.js';
 import { S, on, emit, saveSettings, loadModels, loadProjects, openProject,
          refreshFiles, persistChat, loadKeys, anyKey, currentModel, model,
-         isFree, isVariable, isFreeRouter, previewURL } from './store.js';
+         isFree, isVariable, isFreeRouter, previewURL, refreshSpend } from './store.js';
 import { PANELS, icon } from './panels.js';
 import { kindIcon } from './icons.js';
 import './panels2.js';
@@ -19,6 +19,7 @@ import './panels8.js';
 import './panels9.js';
 import { importEngineProject, runPluginCommand } from './panels10.js';
 import './panels11.js';
+import './panels12.js';
 import { openPalette } from './palette.js';
 import { wireAdvisorStream } from './panels3.js';
 import { visiblePanels } from './appearance.js';
@@ -535,7 +536,9 @@ async function send(origin = 'user') {
   }
 
   // Budget guard: fall back to free models instead of overspending.
-  if (S.budgetCap > 0 && (S.settings.session_cost || 0) >= S.budgetCap && !isFree(currentModel())) {
+  const cap = Number(S.settings.budget_usd) || 0;
+  if (cap > 0 && (S.settings.session_cost || 0) >= cap && !isFree(currentModel())
+      && !(currentModel()?.route || '').startsWith('local')) {
     const free = S.models.find(m => isFreeRouter(m)) || S.models.find(m => isFree(m) && m.tools);
     if (free) {
       await saveSettings({ chat_model: free.id });
@@ -1356,6 +1359,7 @@ async function wireStream() {
   await listen('chat:done', async ev => {
     const p = ev.payload;
     if (p.stream !== S.streaming) return;
+    refreshSpend().then(paintBudget);
     const m = S.chat[S.chat.length - 1];
     // The full render below has every chunk; a frame still waiting would add its text twice.
     cancelStreamFrame();
@@ -1431,6 +1435,8 @@ async function wireStream() {
     renderMessages();
     await persistChat();
     await refreshCost();
+    // The Goals loop judges the attempt from this, never from the model's word.
+    emit('turn-done', { incomplete: !!p.incomplete, error: p.error || '', opErrors: p.applied?.errors || [] });
     // A follow-up typed while the model was working goes now.
     await flushQueue();
   });
@@ -1778,6 +1784,12 @@ async function boot() {
   on('keys', renderMessages);
   on('model-changed', paintModelBtn);
   on('show-panel', id => show(id));
+  // Goals sends its brief the way a person would, so it shows in the chat.
+  on('send-text', async ({ text, started }) => {
+    const box = $('#prompt'); box.value = text; autoGrow();
+    await send('goal');
+    started?.(!!S.streaming);
+  });
   on('pick-advisor-model', () => { advisorPick = true; openModelSheet(); });
   on('cost', refreshCost);
   on('compose', text => {

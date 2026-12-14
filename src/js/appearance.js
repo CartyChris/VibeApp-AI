@@ -1,6 +1,7 @@
 // The Appearance panel: presets, per-token colour editing, layout, type,
 // motion, bezel finish, and the rail manager (reorder / hide panels).
 
+import { BACKDROPS, SURFACES } from './backdrop.js';
 import { el, clear, ok, err, toast, debounce, download, dialog, call, guard, askConfirm} from './api.js';
 import { S, on, emit } from './store.js';
 import { PANELS, shell, emptyState, icon } from './panels.js';
@@ -182,6 +183,14 @@ reg({
 
       body.append(row('Compact rail', 'Icons only, no labels',
         toggle(!!L.railCompact, async v => { await save(setL({ railCompact: v })); paint(); })));
+
+      body.append(row('Surfaces', 'How cards, panels and buttons are drawn',
+        segmented(Object.entries(SURFACES), L.surface || 'flat',
+          async v => { await save(setL({ surface: v })); paint(); })));
+
+      body.append(row('Background', 'Animated scenes behind the studio. They pause when the window is hidden and stay still with Animation off',
+        segmented(Object.entries(BACKDROPS), L.backdrop || 'none',
+          async v => { await save(setL({ backdrop: v })); paint(); })));
 
       body.append(row('Animation', 'Turn off for reduced motion',
         toggle(L.motion !== false, async v => { await save(setL({ motion: v })); paint(); })));

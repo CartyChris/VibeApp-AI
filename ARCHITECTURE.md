@@ -12,7 +12,7 @@ no framework. ~7 MB binary.
 ## 0. Ground rules
 
 1. **Run the tests before and after every change.** `cd src-tauri && cargo test --lib`
-   — 641 tests, all passing. If a test fails after your change, you broke
+   — 681 tests, all passing. If a test fails after your change, you broke
    something, or the test encodes a rule you did not know about. Read the test
    name; they are written as sentences describing the rule.
 2. **Never delete or weaken a test to make it pass.** Several tests exist
@@ -239,6 +239,35 @@ covered by tests. The test names are given so you can find the guard.
 ## 4. Hard invariants
 
 Violating these is a bug even if tests pass.
+
+**Model calls, spend, traces, goals (1.4.0)**
+- Every model call goes through `providers::stream_chat_resilient`. That one function
+  refuses a paid call once the budget is spent (`spend::refuse`, checked *before* the
+  request), opens a trace span, reads back cached and reasoning tokens, prices the call
+  and records it (`spend::record`). Never call a provider anywhere else, or the budget,
+  the Usage panel and the Runs panel all go blind to it.
+- The system prompt is split at `providers::CACHE_SPLIT`. Everything before it (rules,
+  stack, engine, tools) must be byte-identical on every turn of a project, so the
+  provider's prompt cache can serve it. Project files, memory, skills, time and
+  per-turn text go after it. `tests::editing_the_project_does_not_throw_the_prompt_cache_away`
+  guards this.
+- Only `goals::Book::judge` sets `passes`. The verdict ANDs observed counts (runtime
+  errors, a blank preview, failed edits, an unfinished reply) with a separate critic's
+  score of 80 or more. The building model's own claim is never read.
+  `a_perfect_score_with_one_runtime_error_does_not_pass` must keep passing. A goal stops
+  after three failed rounds and the files go back to the last checkpoint.
+- Traces store truncated text and token counts, never tool output and never keys.
+  Deleting a project deletes its runs.
+- Local runtimes: the app never starts a runtime or loads a model on its own. A request
+  always sends `num_ctx` (Ollama otherwise drops the *start* of the prompt: the
+  instructions), one local request runs at a time (`LOCAL_TURN`), and a model estimated
+  to need more than three quarters of RAM is refused unless the user allows it. Unload
+  happens only from the button. No credential is ever sent to a loopback address.
+- An API key never goes in a URL (`check.py` fails on `?key={`). Google gets
+  `x-goog-api-key`.
+- `vibe:replace` tolerates indentation and trailing-space differences (models, small
+  ones especially, misquote both), but the words must match and the anchor must still
+  occur exactly once. Tolerance never becomes guessing.
 
 **Security / trust**
 - Model output is untrusted. It may not execute shell, may not escape the
@@ -623,7 +652,7 @@ Streaming uses two events: `chat:delta` (kinds: `text`, `reasoning`, `image`,
 ## 7. Verification workflow
 
 ```bash
-python3 tools/check.py                    # frontend + 641 Rust tests + invariants
+python3 tools/check.py                    # frontend + 681 Rust tests + invariants
 npx tauri build --bundles app             # must compile clean
 ./tools/package_dmg.sh                    # signs + packages to ~/Downloads
 ```
@@ -705,11 +734,57 @@ JS uses the `el()` helper rather than template strings for DOM construction.
 
 Written so this file alone is enough to continue — no prior conversation needed.
 
-**Green as of last build (1.3.0):** 641 Rust tests, `tools/check.py` clean, 169
-Tauri commands, 42 panels, 19 JS modules, app installed to `/Applications`, DMG in
+**Green as of last build (1.4.0):** 681 Rust tests, `tools/check.py` clean, 182
+Tauri commands, 44 panels, 21 JS modules, app installed to `/Applications`, DMG in
 `~/Downloads`, source on GitHub at `CartyChris/VibeApp-AI` (MIT).
 
-### What the latest build added (1.3.0)
+### What the latest build added (1.4.0)
+
+- **Goals**: one request becomes 8–20 observable goals (all failing at the start). Each
+  round sends one goal with progress, "do not redo", "do not break" and the last failure;
+  the app judges it from the preview and a separate critic, checkpoints on a pass and
+  rewinds after three failures. Log and checkpoints live in `goals.json`, outside the
+  project files.
+- **Runs**: a span tree per chat, review, arena and swarm run, with warnings for circular
+  steps, a stuck line, all-thinking replies, empty steps, context drops, error cascades,
+  a heavy thinking share and an uncached prompt. Cost per finished build (all spend over
+  builds that finished cleanly), waste, first-try rate and cache hit rate.
+- **Spend**: cached and cache-write tokens priced properly, reasoning tokens counted, the
+  provider's own cost used when it reports one, and a hard budget that refuses paid calls
+  before they are sent.
+- **Requests current models accept**: Claude 4.6+ adaptive thinking with effort (no
+  temperature or `budget_tokens` on 4.7+), dotted ids turned into dashed ones, `refusal`
+  handled; OpenAI reasoners get `max_completion_tokens` and `reasoning_effort`;
+  OpenRouter-only fields go only to OpenRouter; Google's key moved to a header.
+- **Local models**: native Ollama `/api/chat` with an explicit window planned from the
+  model and this Mac's RAM, the prompt fitted to it (oldest turns, then project text,
+  never the instructions), a short prompt for small windows, temperature and keep-alive
+  settings, a 20-minute patience for the first token with a live "reading the prompt"
+  note, Stop that works while waiting, a clear message when the server is off, `<think>`
+  removed however it is split, and Details/Unload in the Local panel.
+- **Edits**: `vibe:replace` lands when only indentation or trailing spaces differ.
+- **Themes**: five surface styles (flat, glass, neon, soft, brutalist), five animated
+  backgrounds (aurora, retro grid, 3D starfield, WebGL shader waves, WebGL nebula) that
+  pause when hidden, and six more palettes. No library added.
+
+### Research ledger (1.4.0) — what was tried and why
+- **Kept: prefix-stable prompt order.** Claim: the stable half of the system prompt is
+  identical across turns, so cached tokens appear from turn two. Checked by test; the
+  Runs panel shows the live cache hit rate.
+- **Kept: harness-side judging.** Claim: no goal passes with a runtime error, whatever
+  the critic says. Checked by test.
+- **Kept: whitespace-tolerant anchors.** Claim: a replace misquoted only in indentation
+  now applies, and an ambiguous or reworded one is still refused. Checked by tests.
+- **Rejected: detecting a truncated local prompt from `prompt_eval_count`.** Ollama
+  counts only the tokens it did not have cached, so a reused prefix would look like
+  truncation on every second turn. The explicit `num_ctx` plus fitting prevents the
+  truncation instead.
+- **Not adopted: text majority voting.** Errors are correlated; more samples of the
+  same wrong answer entrench it. Arena compares running results instead.
+- **Not adopted: a response cache.** Every turn changes the project, so a cached answer
+  would be an answer to a different question.
+
+### Earlier (1.3.0)
 
 - **Android**: Pixel 9 Pro XL and Galaxy S25 Ultra frames join the Pixel/Galaxy/tablet set,
   with a Material status bar, Galaxy 3-button or Pixel gesture navigation, a working Back
@@ -857,6 +932,15 @@ retrieval; custom models now resolve everywhere.
   no runtime errors, `enterCastle` defined, the hero-select screen rendered.
 
 ### NOT verified — do not call these working
+- **1.4.0 request shapes have not been sent to a live provider.** The Claude adaptive
+  thinking body, the OpenAI reasoner body and Google's header key are checked against
+  the documented shapes in tests, not against real accounts (no paid calls were made).
+- **No local model has been run** (by instruction). The Ollama path is tested against a
+  mock server that speaks `/api/ps`, `/api/tags`, `/api/show` and `/api/chat`.
+- **The Goals loop has not run end-to-end against a real model.** The judge, the brief,
+  checkpoints and rewind are unit-tested; the panel's send/settle/judge loop is not.
+- **The animated backgrounds were checked in a browser page, not inside the app's
+  WKWebView.** If WebGL is unavailable there, the shader scenes fall back to Aurora.
 - **The Android Emulator bridge has not run against a real emulator**: no Android SDK is
   installed. The loopback server and argument guards are tested; `adb`/`emulator` are not.
 - **The Windows build has only been compiled by CI** (if the workflow run is green); nobody
