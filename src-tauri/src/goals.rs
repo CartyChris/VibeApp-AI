@@ -80,9 +80,20 @@ pub struct Evidence {
     pub blank: bool,
     /// Edits that could not be applied, and files that do not parse.
     pub op_errors: Vec<String>,
+    /// What a playtest saw that is not an error. For the judge to weigh.
+    pub play_notes: Vec<String>,
 }
 
 impl Evidence {
+    /// Appended to what the judge reads.
+    pub fn observed(&self) -> String {
+        if self.play_notes.is_empty() {
+            return String::new();
+        }
+        let lines: String = self.play_notes.iter().take(6).map(|n| format!("- {}\n", n.chars().take(300).collect::<String>())).collect();
+        format!("\nA playtest observed:\n{lines}")
+    }
+
     /// A failure plain enough that no second opinion is worth paying for.
     pub fn failure(&self) -> Option<String> {
         let list = |v: &[String]| v.iter().take(3).map(|s| s.chars().take(200).collect::<String>()).collect::<Vec<_>>().join("; ");
@@ -379,6 +390,14 @@ mod tests {
         let v = b.judge(1, &ev, Some(&says(100))).unwrap();
         assert!(!v.passed && !b.goals[0].passes);
         assert!(v.note.contains("x is not defined"));
+    }
+
+    #[test]
+    fn play_notes_alone_are_not_a_failure() {
+        let ev = Evidence { play_notes: vec!["Did nothing when tapped: \"Start\".".into()], ..Default::default() };
+        assert_eq!(ev.failure(), None);
+        assert!(ev.observed().contains("A playtest observed:\n- Did nothing"));
+        assert_eq!(Evidence::default().observed(), "");
     }
 
     #[test]

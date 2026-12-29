@@ -156,6 +156,12 @@ pub struct Settings {
     /// fix, "auto" sends it (at most twice per request), "off" stays out of it.
     #[serde(default = "heal_ask")]
     pub heal: String,
+    /// Tap through the running app after a build and report what broke.
+    #[serde(default = "yes")]
+    pub playtest: bool,
+    /// Ask GitHub at startup whether there is a newer release.
+    #[serde(default = "yes")]
+    pub update_check: bool,
     /// Default for how a turn's work lands: "live" writes as it streams,
     /// "review" stages it for approval, "sandbox" previews it on a copy.
     #[serde(default = "live_mode")]
@@ -210,6 +216,8 @@ impl Default for Settings {
             verify_output: true,
             apply_mode: live_mode(),
             heal: heal_ask(),
+            playtest: true,
+            update_check: true,
             local_ctx: 0,
             local_temperature: 0.3,
             local_keep_minutes: 10,

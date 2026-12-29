@@ -5,6 +5,7 @@ import { el, clear, call, guard, ok, err, toast, listen, latest, money, tokens, 
          askConfirm } from './api.js';
 import { S, on, emit, refreshFiles, previewBase } from './store.js';
 import { PANELS, shell, emptyState, icon } from './panels.js';
+import { runPlaytest, summary } from './playtest.js';
 
 const reg = p => { PANELS.push(p); return p; };
 
@@ -138,6 +139,7 @@ reg({
     let live = false;
     const progress = new Map();
     const runtime = new Map();
+    const played = new Map();   // run id + slot -> playtest summary
 
     const usable = () => (S.models || [])
       .filter(m => !(m.out_mod || []).includes('image') && !(m.out_mod || []).includes('audio'))
@@ -190,6 +192,26 @@ reg({
           }));
         },
       });
+      const key = `${run.id}/${sl.slot}`;
+      const playLine = el('div', { class: 'hint', text: played.get(key) || '' });
+      const play = el('button', {
+        class: 'btn xs', text: 'Playtest',
+        disabled: sl.status !== 'done' || !sl.files,
+        onclick: async () => {
+          play.disabled = true;
+          playLine.textContent = 'Playtesting…';
+          let frame = stage.firstChild;
+          if (!frame) {
+            preview.click();
+            frame = stage.firstChild;
+            await new Promise(res => { frame.onload = res; });
+            frame.onload = null;
+          }
+          played.set(key, summary(await runPlaytest(frame)));
+          playLine.textContent = played.get(key);
+          play.disabled = false;
+        },
+      });
       const adopt = el('button', {
         class: 'btn xs primary', text: 'Adopt',
         disabled: sl.status !== 'done' || !sl.files,
@@ -233,7 +255,8 @@ reg({
         sl.prose ? el('details', { class: 'arena-issues' },
           el('summary', { text: 'What it says it did' }),
           el('div', { class: 'hint', text: sl.prose.slice(0, 1200) })) : null,
-        el('div', { class: 'row actions' }, adopt, preview),
+        playLine,
+        el('div', { class: 'row actions' }, adopt, preview, play),
         stage);
     };
 

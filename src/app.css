@@ -228,6 +228,8 @@ input, textarea, select { font: inherit; color: inherit; }
 
 .panel { flex: 1; display: none; flex-direction: column; min-height: 0; }
 .panel.active { display: flex; }
+/* Laid out but unseen, while a playtest taps through a preview that is not on screen. */
+.panel.probing:not(.active) { display: flex; position: fixed; left: 0; top: 0; width: 900px; height: 1100px; opacity: 0; pointer-events: none; z-index: -1; }
 
 .panel-head {
   display: flex; align-items: center; gap: 8px;
@@ -1251,6 +1253,7 @@ table.grid tr:hover td { background: var(--hover); }
 }
 .msg:hover .msg-act, .msg-act:focus-visible { opacity: 1; }
 .msg-act:hover { background: var(--hover-2); color: var(--ink); }
+.msg-act.on { opacity: 1; color: var(--accent); }
 .msg-act .ic svg { width: 11px; height: 11px; }
 .runtime-note {
   display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 8px 10px;
@@ -1400,3 +1403,5 @@ body.surface-brutal .card, body.surface-brutal .stat, body.surface-brutal .btn, 
 }
 body.surface-brutal .btn:active { transform: translate(2px, 2px); box-shadow: 2px 2px 0 var(--ink); }
 body.surface-brutal .panel-title { text-transform: uppercase; letter-spacing: .6px; font-weight: 800; }
+
+.msg-act:focus-visible { opacity: 1; }

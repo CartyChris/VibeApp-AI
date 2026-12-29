@@ -7,11 +7,29 @@ import { S, on, emit, saveSettings, refreshFiles, updateProject, previewURL,
          loadModels, isFree, isVariable, isFreeRouter, model } from './store.js';
 import { renderStage, buildDevice, screenSize, insets, deviceGroups, deviceById } from './sim.js';
 import { icon } from './icons.js';
+import { runPlaytest } from './playtest.js';
 
 export const PANELS = [];
 const reg = p => { PANELS.push(p); return p; };
 
 export { icon };
+
+let preview = null;   // { root, frame() } once the preview panel is mounted
+
+/** Playtest the main preview, keeping the report in S.playtest. */
+export async function playPreview() {
+  const frame = preview?.frame();
+  if (!frame?.isConnected) return null;
+  // A hidden panel has no size, so nothing in it could be tapped.
+  preview.root.classList.add('probing');
+  try {
+    S.playtest = await runPlaytest(frame);
+  } finally {
+    preview.root.classList.remove('probing');
+  }
+  emit('playtest');
+  return S.playtest;
+}
 
 /** Standard panel scaffold: header row + scrollable body. */
 export function shell(title, sub, tools = [], pad = true) {
@@ -69,6 +87,7 @@ reg({
     head.insertBefore(fpsPill, head.querySelector('.spacer').nextSibling);
 
     let iframe = null;
+    preview = { root, frame: () => S.project ? iframe : null };
 
     const paint = () => {
       if (!S.project) { clear(stage); stage.append(emptyState('phone', 'Nothing to preview yet', 'Create a project, then describe your app.')); return; }

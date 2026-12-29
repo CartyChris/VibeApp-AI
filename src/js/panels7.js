@@ -5,9 +5,10 @@
 // opinion computed in the frontend would drift from what the panel claims,
 // and the number at the top has to mean the list underneath it.
 
-import { el, clear, call, err, latest } from './api.js';
+import { el, clear, call, err, toast, latest } from './api.js';
 import { S, on, emit } from './store.js';
-import { PANELS, shell, emptyState, icon } from './panels.js';
+import { PANELS, shell, emptyState, icon, playPreview } from './panels.js';
+import { findings, summary, fixPrompt as playFix } from './playtest.js';
 
 const reg = p => { PANELS.push(p); return p; };
 
@@ -225,6 +226,44 @@ reg({
         + 'enough context for the model to go straight to the file.' }),
       out);
 
+    paint();
+    host.append(root);
+    return root;
+  },
+});
+
+reg({
+  id: 'playtest', label: 'Playtest', icon: icon('game'), group: 1,
+  mount(host) {
+    const runBtn = el('button', { class: 'btn sm primary', text: 'Run' });
+    const { root, body } = shell('Playtest', 'Taps through the running app and reports what broke', [runBtn]);
+
+    const list = (title, items) => items?.length ? el('div', { class: 'card' }, el('h4', { text: title }),
+      ...items.map(t => el('div', { class: 'hint', text: t }))) : null;
+
+    const paint = () => {
+      clear(body);
+      const r = S.playtest;
+      if (!r) return body.append(emptyState('game', 'No playtest yet', 'Run one on the current preview.'));
+      const found = findings(r);
+      body.append(el('p', { text: summary(r) }));
+      for (const n of [
+        list('Findings', found.map(f => f.text)),
+        found.length ? el('button', { class: 'btn sm primary', text: 'Fix', onclick: () => emit('playtest-fix', playFix(r)) }) : null,
+        list('Tapped', r.controls),
+        list('Skipped', r.skipped),
+      ]) if (n) body.append(n);
+    };
+
+    runBtn.onclick = async () => {
+      if (!S.project) return err('Open a project first.');
+      runBtn.disabled = true; runBtn.textContent = 'Running…';
+      if (!await playPreview()) toast(summary(null));
+      runBtn.disabled = false; runBtn.textContent = 'Run';
+    };
+    on('playtest', paint);
+    let openId = S.project?.id;
+    on('project', () => { if (S.project?.id !== openId) { openId = S.project?.id; S.playtest = null; paint(); } });
     paint();
     host.append(root);
     return root;

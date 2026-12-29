@@ -208,12 +208,12 @@ function modal(build) {
 }
 
 /** Ask for a line of text. Resolves to the string, or null if cancelled. */
-export function askText(title, { value = '', placeholder = '', confirm = 'OK', help = '' } = {}) {
+export function askText(title, { value = '', placeholder = '', confirm = 'OK', help = '', optional = false } = {}) {
   return modal((box, done) => {
     const input = el('input', { class: 'field', value, placeholder });
     const go = () => {
       const v = input.value.trim();
-      if (!v) { input.focus(); return; }
+      if (!v && !optional) { input.focus(); return; }
       done(v);
     };
     input.addEventListener('keydown', e => {

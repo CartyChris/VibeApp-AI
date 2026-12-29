@@ -75,6 +75,12 @@ MY REQUEST:
 
 ---
 
+## Since 1.5.0
+
+Read ARCHITECTURE.md section 4, "Playtest, salvage, trust", before touching the preview,
+the parser or MCP approval. After any change to `probe.js`, run it against a broken page
+and a clean one: a check that has never fired proves nothing.
+
 ## Optional extras
 
 **If the agent has no file access**, prepend: *"I will paste files on request.

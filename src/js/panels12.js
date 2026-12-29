@@ -4,7 +4,8 @@
 import { el, clear, call, guard, ok, err, toast, money, tokens, ago, latest,
          askText, askConfirm } from './api.js';
 import { S, on, emit, refreshFiles } from './store.js';
-import { PANELS, shell, emptyState, icon } from './panels.js';
+import { PANELS, shell, emptyState, icon, playPreview } from './panels.js';
+import { findings } from './playtest.js';
 
 const reg = p => { PANELS.push(p); return p; };
 const pct = n => n == null ? '—' : `${Math.round(n * 100)}%`;
@@ -54,7 +55,17 @@ async function runGoals(id, paint) {
       if (!t) { err('The attempt did not start. Check the chat for why.'); break; }
       if (goalRun.stop) break;
       await settle();
+      let playNotes = [];
+      if (S.settings.playtest !== false) {
+        const report = await playPreview();
+        // Long enough for an automatic repair to have started, if one will.
+        await sleep(1500);
+        // A repair the playtest set off has to land and load before judging.
+        if (S.streaming) { await once('turn-done'); await settle(); }
+        playNotes = findings(report).filter(f => !f.bad).map(f => f.text);
+      }
       const evidence = {
+        playNotes,
         incomplete: !!(t.incomplete || t.error),
         runtimeErrors: [...new Set(S.errors.map(e => String(e.message || '').slice(0, 300)))].slice(0, 20),
         blank: !!S.blank,

@@ -182,11 +182,15 @@ pub const RUNTIME_SHIM: &str = r#"<script>(function(){
 })();</script>
 "#;
 
+/// Taps through the running app when asked. See `probe.js`.
+pub const PROBE: &str = include_str!("probe.js");
+
 /// Insert the shim (and the project's env vars) as early as possible so it can
 /// catch errors thrown by the page's own scripts.
 pub fn inject(html: &str, env_script: &str) -> String {
-    let shift = env_script.matches('\n').count() + RUNTIME_SHIM.matches('\n').count();
-    let payload = format!("<script>window.__vibeLineShift={shift};</script>{env_script}{RUNTIME_SHIM}");
+    let probe = format!("<script>{PROBE}</script>");
+    let shift = [env_script, RUNTIME_SHIM, &probe].iter().map(|s| s.matches('\n').count()).sum::<usize>();
+    let payload = format!("<script>window.__vibeLineShift={shift};</script>{env_script}{RUNTIME_SHIM}{probe}");
     let lower = html.to_lowercase();
 
     if let Some(i) = lower.find("<head>") {
@@ -532,7 +536,7 @@ mod tests {
     fn the_shim_is_told_exactly_how_far_it_pushed_the_page_down() {
         // Every reported line was off by this much until the shim subtracted it.
         let out = inject("<html><head>\n<title>x</title></head></html>", "");
-        let want = RUNTIME_SHIM.matches('\n').count();
+        let want = RUNTIME_SHIM.matches('\n').count() + PROBE.matches('\n').count();
         assert!(out.contains(&format!("__vibeLineShift={want};")), "{}", &out[..80]);
         let original = "<html><head>\n<script>\nboom\n</script></head></html>";
         let served = inject(original, "");
@@ -543,7 +547,7 @@ mod tests {
     #[test]
     fn env_lines_count_towards_the_shift_too() {
         let out = inject("<head></head>", "<script>\nvar e=1;\n</script>\n");
-        let want = 3 + RUNTIME_SHIM.matches('\n').count();
+        let want = 3 + RUNTIME_SHIM.matches('\n').count() + PROBE.matches('\n').count();
         assert!(out.contains(&format!("__vibeLineShift={want};")));
     }
 

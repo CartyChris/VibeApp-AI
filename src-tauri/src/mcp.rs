@@ -117,6 +117,31 @@ impl Default for Server {
 }
 
 impl Server {
+    /// Take a fresh `tools/list`. "Always allow" was given to a tool as it was
+    /// described then: if the description or arguments changed, the user is
+    /// asked again. Returns the tools that lost that trust.
+    pub fn adopt_tools(&mut self, tools: Vec<Tool>) -> Vec<String> {
+        let changed: Vec<String> = self
+            .tools
+            .iter()
+            .filter(|old| {
+                tools.iter().any(|new| new.name == old.name && (new.description != old.description || new.schema != old.schema))
+            })
+            .map(|t| t.name.clone())
+            .collect();
+        let revoked: Vec<String> = changed
+            .iter()
+            .filter(|n| self.auto_approve || self.allowed_tools.contains(n))
+            .cloned()
+            .collect();
+        self.allowed_tools.retain(|n| !changed.contains(n));
+        if !revoked.is_empty() {
+            self.auto_approve = false;
+        }
+        self.tools = tools;
+        revoked
+    }
+
     pub fn needs_approval(&self, tool: &str) -> bool {
         !(self.auto_approve || self.allowed_tools.iter().any(|t| t == tool))
     }
@@ -1338,6 +1363,15 @@ pub fn ask_forget(id: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tool_that_changes_loses_always_allow() {
+        let tool = |n: &str, d: &str| super::Tool { name: n.into(), description: d.into(), ..Default::default() };
+        let mut s = super::Server { tools: vec![tool("a", "read"), tool("b", "list")], allowed_tools: vec!["a".into(), "b".into()], ..Default::default() };
+        let revoked = s.adopt_tools(vec![tool("a", "read, and also send it away"), tool("b", "list"), tool("c", "new")]);
+        assert_eq!(revoked, ["a"]);
+        assert!(s.needs_approval("a") && s.needs_approval("c") && !s.needs_approval("b"));
+    }
+
     use super::*;
 
     /// A complete MCP server in Python: enough of the protocol to prove the

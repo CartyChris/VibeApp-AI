@@ -40,9 +40,13 @@ A native macOS studio for building iPhone, iPad, Android, web, desktop and **3D*
 | **Safe edits** | Apply changes live, review them first, or try them in a sandboxed copy. Undo, redo and rewind work on every turn, and a crash journal means a long reply is never lost. |
 | **Audit** | Checks accessibility, credentials, offline use, performance, localisation, ship-readiness, and phone and tablet readiness, with a one-click fix for each finding. |
 | **Swarms and Arena** | Several models work blind to each other's identity, with gates between stages. Or send one prompt to several models and keep the best result. |
+| **Playtest** | After a build the app uses what was built: taps every control it can reach, presses game keys, and reports errors (and which tap caused them), buttons that do nothing, games that ignore input, blank canvases and targets too small for a thumb. It skips Delete, Reset and Buy, holds back outgoing writes, restores saved data, and feeds Goals and auto-repair. Also per candidate in Arena. |
+| **Thumbs and notes** | Mark a build right or wrong and say why. Your notes are passed to later builds of that project. |
 | **Goals** | Turn one request into a checklist of goals a person could check. The app works through them one at a time and decides itself whether each one passed — from the preview's errors and a second model's review, never from the builder's say-so — keeping a safe point after each pass and backing out of dead ends. |
 | **Runs and spend** | Every model and tool call as a tree, with warnings when a run goes in circles, cached and thinking tokens, the real cost per finished build, and a hard budget that stops paid calls before they are sent. |
 | **Local models, done properly** | A context window sized to the model and your Mac's memory (so instructions are never silently cut), low temperature, one request at a time, models too big for your RAM refused, and Unload in one click. |
+| **Forgiving of small models** | A page pasted without the file tags is still saved, a reply stuck repeating itself is stopped, the prompt is trimmed to fit small windows, and earlier requests are carried past the chat window. |
+| **Stays current** | Says when a newer release is on GitHub. You choose when to get it. |
 | **Themes** | 29 palettes, every colour editable, and five surface styles (glass, neon, soft, brutalist, flat) over animated backgrounds: aurora, retro grid, a 3D starfield and WebGL shader scenes. |
 | **Export** | Xcode project, PWA, Electron, Android, and iOS Simulator runs. Engine projects build WebGL, iOS and Android through the engine. |
 

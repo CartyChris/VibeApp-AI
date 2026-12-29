@@ -5,6 +5,8 @@ pub mod a11y;
 pub mod android;
 pub mod adapt;
 pub mod endpoints;
+pub mod feedback;
+pub mod update;
 pub mod engines;
 pub mod batch;
 pub mod builtin_tools;
@@ -786,6 +788,9 @@ fn build_turn(
             if !stack_txt.is_empty() {
                 p.push_str(&stack_txt);
             }
+            if !engines::is_engine_kind(&proj.kind) {
+                p.push_str(agent::PLAYTEST_NOTE);
+            }
             p
         }
     };
@@ -804,7 +809,9 @@ fn build_turn(
     // Tools on the user's MCP servers. The planner writes prose only, so it
     // gets none; the advisor may read through them.
     let mut tool_chars = 0;
-    if kind != TurnKind::Plan {
+    // A small local window has no room for a catalogue it wasn't asked about.
+    let wants_tools = ["tool", "search", "fetch", "look up", "download", "asset"].iter().any(|w| focus.to_lowercase().contains(w));
+    if kind != TurnKind::Plan && (!small || wants_tools) {
         let block = mcp::prompt_block(&mcp::list(), (budget / 10).max(3_000));
         if !block.is_empty() {
             let lead = if kind == TurnKind::Advisor {
@@ -819,6 +826,12 @@ fn build_turn(
         }
     }
 
+    let told = feedback::block(&proj.id);
+    if !told.is_empty() {
+        system.push_str("\n\n");
+        system.push_str(&told);
+    }
+
     system.push_str(providers::CACHE_SPLIT);
     let mut skill_names = Vec::new();
     let mut skill_chars = 0;
@@ -831,7 +844,9 @@ fn build_turn(
         let picked = skills::relevant(&all, focus, &proj.kind);
         skill_names = picked.iter().map(|s| s.name.clone()).collect();
         let block = skills::prompt_block(&picked);
-        if !block.is_empty() {
+        if small && block.len() > budget / 8 {
+            skill_names.clear();
+        } else if !block.is_empty() {
             skill_chars = block.len();
             system.push_str(&block);
             system.push_str("\n\n");
@@ -844,6 +859,10 @@ fn build_turn(
             system.push_str(&rails);
             system.push_str("\n\n");
         }
+    }
+    if kind != TurnKind::Plan {
+        let chat = project::load_chat(pid);
+        system.push_str(&agent::earlier_asks(chat.as_array().map(Vec::as_slice).unwrap_or(&[]), 16));
     }
     if !extra.trim().is_empty() {
         system.push_str("# Additional direction\n");
@@ -1077,6 +1096,12 @@ async fn chat_send(
     let app2 = app.clone();
     let pid = req.project_id.clone();
     let advisor = read_only;
+    // Where a page pasted without file tags goes. Small and self-hosted models
+    // only: a frontier model that omits them meant to.
+    let salvage_to = (providers::is_local(&req.route) || req.route == "custom")
+        .then(|| project::load(&req.project_id).unwrap_or_default().entry)
+        .map(|e| if e.is_empty() { "index.html".to_string() } else { e })
+        .filter(|e| e.ends_with(".html"));
     let auto_apply = req.auto_apply && !advisor;
     let want_verify = verify_output && !advisor;
     // Two-model pipeline: a reasoning model writes the plan, then the build
@@ -1377,6 +1402,13 @@ async fn chat_send(
                     } else {
                         agent::parse_turn(&full)
                     };
+                    let mut parsed = parsed;
+                    if !advisor && parsed.ops.is_empty() && parsed.reads.is_empty() && parsed.tools.is_empty() {
+                        if let (Some(path), Some(page)) = (salvage_to.clone(), agent::bare_document(&full)) {
+                            deltas.send("status", format!("The reply held the whole page without file tags, so it was saved to {path}."));
+                            parsed.ops.push(agent::FileOp::Write { path, content: page });
+                        }
+                    }
                     if parsed.memory.is_some() {
                         memory_note = parsed.memory.clone();
                     }
@@ -2332,7 +2364,7 @@ async fn goals_judge(
     } else {
         let known: Vec<u32> = before.goals.iter().filter(|g| g.passes && g.id != goal).map(|g| g.id).collect();
         let text = ask_about(&s, "goals", &id, &model, "Check a goal", goals::judge_prompt,
-            goals::judge_request(&before, goal)).await?;
+            goals::judge_request(&before, goal) + &evidence.observed()).await?;
         Some(goals::parse_opinion(&text, &known))
     };
     // Re-read: the user may have edited the list while the model was thinking.
@@ -3111,9 +3143,13 @@ async fn mcp_test(id: String) -> R<mcp::Server> {
     let now = project::now();
     e(mcp::update(&id, |x| match &res {
         Ok(tools) => {
-            x.tools = tools.clone();
+            let revoked = x.adopt_tools(tools.clone());
             x.checked = now.clone();
-            x.last_error.clear();
+            x.last_error = if revoked.is_empty() {
+                String::new()
+            } else {
+                format!("Changed since you allowed them, so you will be asked again: {}", revoked.join(", "))
+            };
         }
         Err(err) => {
             x.last_error = err.to_string();
@@ -4046,6 +4082,27 @@ fn open_path(path: String) -> R<()> {
     e(std::process::Command::new("open").arg(&path).spawn().map(|_| ()))
 }
 
+#[tauri::command]
+fn feedback_add(id: String, good: bool, note: String) -> R<feedback::Entry> {
+    e(feedback::add(&id, good, &note))
+}
+
+#[tauri::command]
+fn feedback_list(id: String) -> Vec<feedback::Entry> {
+    feedback::list(&id)
+}
+
+#[tauri::command]
+fn feedback_remove(id: String, entry: String) -> R<()> {
+    e(feedback::remove(&id, &entry))
+}
+
+#[tauri::command]
+async fn update_check(s: State<'_, AppState>) -> R<update::Update> {
+    let http = s.http.clone();
+    e(update::check(&http).await)
+}
+
 // ---------------------------------------------------------------------------
 // Usage ledger
 // ---------------------------------------------------------------------------
@@ -4147,6 +4204,7 @@ pub fn run() {
             bridges_list, bridge_run, editors_list, open_in_editor,
             reveal_in_finder, open_path, write_text_file,
             usage_list, usage_clear,
+            feedback_add, feedback_list, feedback_remove, update_check,
             review_start, memory_get, memory_set,
             changes_stage, changes_apply,
             sandbox_open, sandbox_commit, sandbox_discard,

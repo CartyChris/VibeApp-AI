@@ -6,7 +6,8 @@ import { $, $$, el, clear, call, guard, ok, err, toast, listen, dialog, md, esc,
 import { S, on, emit, saveSettings, loadModels, loadProjects, openProject,
          refreshFiles, persistChat, loadKeys, anyKey, currentModel, model,
          isFree, isVariable, isFreeRouter, previewURL, refreshSpend } from './store.js';
-import { PANELS, icon } from './panels.js';
+import { PANELS, icon, playPreview } from './panels.js';
+import { findings, summary, fixPrompt } from './playtest.js';
 import { kindIcon } from './icons.js';
 import './panels2.js';
 import './appearance.js';
@@ -255,7 +256,13 @@ function renderMessage(m) {
     mc ? el('span', { style: { opacity: .7, textTransform: 'none', letterSpacing: 0 }, text: `· ${mc.name}` }) : null,
     m.streaming ? el('span', { class: 'typing' }, el('i'), el('i'), el('i')) : null,
     stamp,
-    m.tookMs ? el('span', { class: 'msg-took', text: `${(m.tookMs / 1000).toFixed(1)}s` }) : null));
+    m.tookMs ? el('span', { class: 'msg-took', text: `${(m.tookMs / 1000).toFixed(1)}s` }) : null,
+    ...(!m.streaming && (m.content || m.ops?.length) ? [true, false].map(good => el('button', {
+      class: `msg-act${m.feedback?.good === good ? ' on' : ''}`,
+      title: good ? 'This was right' : 'This was wrong',
+      'aria-label': good ? 'Thumbs up' : 'Thumbs down', 'aria-pressed': String(m.feedback?.good === good),
+      onclick: () => rate(m, good),
+    }, el('span', { class: 'ic', html: icon(good ? 'thumbup' : 'thumbdown') }))) : [])));
 
   const b = el('div', { class: 'bubble' });
 
@@ -300,6 +307,13 @@ function renderMessage(m) {
       r.auto ? null : el('button', { class: 'btn xs', text: 'See details', onclick: () => show('doctor') })));
   }
 
+  if (m.playtest && S.chat[S.chat.length - 1] === m && !m.streaming) {
+    b.append(el('div', { class: 'runtime-note' },
+      el('span', { class: 'ic', html: icon('game') }),
+      el('span', { class: 'grow', text: `Playtest: ${m.playtest}` }),
+      m.playFix && !S.errors.length ? el('button', { class: 'btn xs primary', text: 'Fix', onclick: () => sendRepair(m.playFix) }) : null));
+  }
+
   if (m.ops?.length) {
     const ops = el('div', { class: 'ops' });
     for (const o of m.ops) {
@@ -341,6 +355,25 @@ function renderMessage(m) {
 
   node.append(b);
   return node;
+}
+
+/** Thumbs up or down. Pressing the same one again takes it back. */
+async function rate(m, good) {
+  if (!S.project) return;
+  const id = S.project.id, old = m.feedback;
+  let note = null;
+  if (old?.good !== good) {
+    note = await askText(good ? 'What was right about it?' : 'What was wrong with it?',
+      { placeholder: 'Optional', confirm: 'Save', optional: true, help: 'A note is passed on to later builds.' });
+    if (note === null) return;
+  }
+  await guard(async () => {
+    if (old) await call('feedback_remove', { id, entry: old.id });
+    delete m.feedback;
+    if (note !== null) m.feedback = { id: (await call('feedback_add', { id, good, note })).id, good };
+  }, 'Saving feedback');
+  renderMessages();
+  await persistChat();
 }
 
 /** Drop file bodies from a past assistant turn — the code is on disk already. */
@@ -558,6 +591,8 @@ async function send(origin = 'user') {
   const ai = { role: 'assistant', content: '', reasoning: '', images: [], ops: [],
                streaming: true, model: S.settings.chat_model,
                at: Date.now(), startedAt: Date.now() };
+  // Only an automatic repair carries what the preview looked like before it.
+  if (origin === 'heal' && autoBase) { ai.healBase = autoBase; autoBase = null; }
   S.chat.push(ai);
 
   box.value = ''; autoGrow();
@@ -770,6 +805,12 @@ function paintModelFilters() {
 function paintHeal() {
   const seg = $('#healSeg');
   if (!seg) return;
+  const play = $('#playtestToggle');
+  play.checked = S.settings.playtest !== false;
+  play.onchange = () => saveSettings({ playtest: play.checked });
+  const upd = $('#updateToggle');
+  upd.checked = S.settings.update_check !== false;
+  upd.onchange = () => saveSettings({ update_check: upd.checked });
   const mode = S.settings.heal || 'ask';
   clear(seg);
   for (const [v, l] of [['ask', 'Offer a fix'], ['auto', 'Fix it'], ['off', 'Do nothing']]) {
@@ -1594,6 +1635,29 @@ async function rewindTo(m) {
 
 const MAX_HEAL = 2;
 let healTimer = null;
+let autoBase = null;
+
+const errorCount = () => new Set(S.errors.map(e => `${e.message}|${e.line}`)).size;
+
+/** Put the files back if an automatic repair left the preview worse off. */
+async function undoWorseRepair(m) {
+  const base = m.healBase;
+  delete m.healBase;
+  const mark = S.chat[S.chat.indexOf(m) - 1]?.mark;
+  if (!base || !mark || !(errorCount() > base.errors || (S.blank && !base.blank))) return false;
+  const done = await guard(async () => { await call('history_rewind', { id: S.project.id, mark }); return true; }, 'Undoing the repair');
+  if (!done) return false;
+  S.errors = []; S.logs = []; S.blank = false;
+  await refreshFiles();
+  await refreshHistory();
+  await restorePending();
+  emit('applied'); emit('errors'); emit('logs');
+  updateBadges();
+  toast('The automatic repair made it worse, so it was undone.');
+  renderMessages();
+  await persistChat();
+  return true;
+}
 
 /** Give the page time to load, then see what it reported. */
 function watchPreview(m) {
@@ -1601,15 +1665,33 @@ function watchPreview(m) {
   // Past the shim's 2.5s blank-screen check, so a blank page has reported in.
   healTimer = setTimeout(async () => {
     if (S.streaming || S.chat[S.chat.length - 1] !== m) return;
-    if (!S.errors.length && !S.blank) return;
+    let played = false;
+    // Compare like with like: a repair of a load error is judged on loading,
+    // before the playtest can dig up something that was always there.
+    if (m.healBase && !m.healBase.played && await undoWorseRepair(m)) return;
+    if (S.settings.playtest !== false && m.ops?.some(o => o.kind !== 'shell') && !S.errors.length && !S.blank) {
+      const report = await playPreview();
+      // Errors the taps provoked arrive through the preview listener.
+      await new Promise(r => setTimeout(r, 300));
+      if (S.streaming || S.chat[S.chat.length - 1] !== m) return;
+      m.playtest = summary(report);
+      if (findings(report).length) m.playFix = fixPrompt(report);
+      played = true;
+    }
+    if (await undoWorseRepair(m)) return;
     const mode = S.settings.heal || 'ask';
-    if (mode === 'off') return;
-    m.runtime = { errors: new Set(S.errors.map(e => `${e.message}|${e.line}`)).size, blank: !!S.blank };
+    if ((!S.errors.length && !S.blank) || mode === 'off') {
+      if (played) { renderMessages(); await persistChat(); }
+      return;
+    }
+    m.runtime = { errors: errorCount(), blank: !!S.blank };
     if (mode === 'auto' && S.healRounds < MAX_HEAL) {
       S.healRounds += 1;
       m.runtime.auto = true;
       renderMessages();
+      autoBase = { errors: m.runtime.errors, blank: m.runtime.blank, played };
       await healNow();
+      autoBase = null;
       return;
     }
     renderMessages();
@@ -1625,10 +1707,13 @@ async function healNow() {
     line: Number(e.line) || 0, col: Number(e.col) || 0, stack: String(e.stack || ''),
   }));
   const r = await guard(() => call('doctor_report', { id: S.project.id, errors, blank: !!S.blank }), 'Reading the errors');
-  if (!r?.prompt) return;
+  if (r?.prompt) await sendRepair(r.prompt);
+}
+
+async function sendRepair(prompt) {
   const box = $('#prompt');
   const draft = box.value;
-  box.value = r.prompt;
+  box.value = prompt;
   await send('heal');
   // Whatever the user was typing is theirs, and comes back.
   box.value = draft;
@@ -1927,6 +2012,7 @@ async function boot() {
   on('model-changed', paintMeter);
   on('pending-refresh', restorePending);
   on('heal-now', healNow);
+  on('playtest-fix', sendRepair);
   on('reload', () => { S.blank = false; });
   $('#ctxMeter').onclick = () => show('context');
   $('#paletteBtn').onclick = () => palette();
@@ -1954,6 +2040,20 @@ async function boot() {
   });
 
   $('#prompt').focus();
+  offerUpdate();
+}
+
+/** A newer release: say so, without getting in the way. A failed check is silent. */
+async function offerUpdate() {
+  if (S.settings.update_check === false) return;
+  const u = await call('update_check').catch(() => null);
+  if (!u?.newer) return;
+  const note = el('div', { class: 'toast' },
+    el('span', { text: `VibeApp AI ${u.latest} is available. ` }),
+    // The opener plugin sends this to the system browser.
+    el('a', { class: 'btn xs primary', href: u.url, target: '_blank', rel: 'noopener', text: 'Get it', onclick: () => setTimeout(() => note.remove(), 0) }),
+    el('button', { class: 'btn xs ghost', text: 'Later', onclick: () => note.remove() }));
+  $('#toasts')?.append(note);
 }
 
 boot().catch(e => {

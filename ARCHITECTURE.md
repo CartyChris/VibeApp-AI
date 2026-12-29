@@ -240,6 +240,22 @@ covered by tests. The test names are given so you can find the guard.
 
 Violating these is a bug even if tests pass.
 
+**Playtest, salvage, trust (1.5.0)**
+- `probe.js` is injected by `preview::inject` after the runtime shim; its lines count
+  toward `__vibeLineShift`. It acts only on `{__vibeCmd:'playtest'}` from the parent.
+  It must stay harmless: skip destructive-looking controls and links that leave the page,
+  stub dialogs, hold back cross-origin writes, restore storage. Page state is restored
+  by reloading the frame (`playtest.js`).
+- Playtest errors are real failures (they arrive through the normal error channel).
+  Dead buttons, small targets and a deaf canvas are advisory (`Evidence::play_notes`)
+  and never fail a goal by themselves. Silent buttons are not judged when the page
+  animates on its own or has a 3D canvas: prefer a miss to a false report.
+- A pasted page is saved without file tags only for local and custom routes, and only
+  when it is the single complete document in the reply (`agent::bare_document`).
+- MCP "always allow" is for a tool as described when allowed (`Server::adopt_tools`).
+- CLI bridges run under a time limit that kills the process group.
+- `update_check` sends nothing about the user and only offers a link.
+
 **Model calls, spend, traces, goals (1.4.0)**
 - Every model call goes through `providers::stream_chat_resilient`. That one function
   refuses a paid call once the budget is spent (`spend::refuse`, checked *before* the
@@ -734,11 +750,27 @@ JS uses the `el()` helper rather than template strings for DOM construction.
 
 Written so this file alone is enough to continue — no prior conversation needed.
 
-**Green as of last build (1.4.0):** 681 Rust tests, `tools/check.py` clean, 182
-Tauri commands, 44 panels, 21 JS modules, app installed to `/Applications`, DMG in
-`~/Downloads`, source on GitHub at `CartyChris/VibeApp-AI` (MIT).
+**Green as of last build (1.5.0):** `cargo test --lib` and `tools/check.py` clean,
+app installed to `/Applications`, DMG in `~/Downloads`, source and release on GitHub at
+`CartyChris/VibeApp-AI` (MIT).
 
-### What the latest build added (1.4.0)
+### What 1.5.0 added
+- **Playtest** (`probe.js`, `js/playtest.js`, panel in `panels7.js`): after builds, in
+  Goals and in Arena. Verified against fixtures in a Chromium browser pane with a dead
+  button, a throwing handler, an animating game that ignores input and an empty canvas,
+  and a clean negative control. Not yet run inside the app's WKWebView.
+- **Found in the user's own history:** image refusals (resent once without images),
+  "can't afford" 402s (resent once with a smaller limit), opaque "Provider returned
+  error" (now shows the upstream reason).
+- **Small models:** page salvage, repetition guard, tool and skill trimming, earlier
+  requests carried past 16 messages.
+- Thumbs with notes (`feedback.rs`, cached prefix), update check (`update.rs`), undo of
+  an automatic repair that made things worse, MCP definition pinning, bridge time limit,
+  outline of omitted files.
+- `tools/ui_smoke.py --write DIR` then serve DIR and run `await __smoke()`: every panel
+  against a fake backend. It catches script errors, not behaviour.
+
+### What 1.4.0 added
 
 - **Goals**: one request becomes 8–20 observable goals (all failing at the start). Each
   round sends one goal with progress, "do not redo", "do not break" and the last failure;

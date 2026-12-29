@@ -8,8 +8,10 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bridge {
@@ -198,11 +200,9 @@ pub fn run_bridge(id: &str, prompt: &str, cwd: &std::path::Path) -> Result<Bridg
         .ok_or_else(|| anyhow!("{} is not installed. Try: {}", def.1, def.3))?;
 
     let started = std::time::Instant::now();
-    let out = Command::new(&bin)
-        .args(headless_args(id, prompt))
-        .current_dir(cwd)
-        .output()
-        .with_context(|| format!("running {}", def.1))?;
+    let mut cmd = Command::new(&bin);
+    cmd.args(headless_args(id, prompt)).current_dir(cwd);
+    let out = output_within(cmd, BRIDGE_LIMIT).with_context(|| format!("running {}", def.1))?;
 
     Ok(BridgeRun {
         ok: out.status.success(),
@@ -210,6 +210,51 @@ pub fn run_bridge(id: &str, prompt: &str, cwd: &std::path::Path) -> Result<Bridg
         error: String::from_utf8_lossy(&out.stderr).trim().chars().take(4000).collect(),
         seconds: started.elapsed().as_secs_f64(),
     })
+}
+
+/// An agent CLI may work for a long while, but not for ever.
+const BRIDGE_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// `Command::output`, with a time limit. At the limit the CLI and whatever it
+/// started are killed, so a stuck run can't hold the turn or keep spending.
+fn output_within(mut cmd: Command, limit: Duration) -> std::io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    let mut child = cmd.spawn()?;
+    // Drained on their own threads: a full pipe would stall the child.
+    let drain = |mut pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe.as_mut() {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let started = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(std::process::Output {
+                status,
+                stdout: out.join().unwrap_or_default(),
+                stderr: err.join().unwrap_or_default(),
+            });
+        }
+        if started.elapsed() >= limit {
+            #[cfg(unix)]
+            let _ = Command::new("kill").args(["-9", "--", &format!("-{}", child.id())]).status();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("stopped after {} minutes without finishing", limit.as_secs() / 60),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Expose installed CLIs as pickable models so they can drive the main chat
@@ -285,6 +330,26 @@ pub fn open_in_editor(editor: &str, path: &std::path::Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_cli_is_killed_at_the_limit() {
+        let mut c = std::process::Command::new("/bin/sleep");
+        c.arg("20");
+        let t = std::time::Instant::now();
+        let e = super::output_within(c, std::time::Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t.elapsed().as_secs() < 5);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_finished_cli_returns_its_output() {
+        let mut c = std::process::Command::new("/bin/echo");
+        c.arg("hello");
+        let o = super::output_within(c, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hello");
+    }
+
     use super::*;
 
     #[test]

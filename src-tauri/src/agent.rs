@@ -114,6 +114,57 @@ pub fn strip_fence(body: &str) -> String {
     lines.join("\n")
 }
 
+/// What the playtest needs from a web build to judge it properly.
+pub const PLAYTEST_NOTE: &str = "\n\n## Playtest\nThe app taps through what you build. Make every button do something visible, at \
+least 44 by 44 points. In a game, also set window.gameState = () => ({ ... }) returning the score, the player's \
+position and the current screen, so the playtest can tell whether input did anything.\n";
+
+/// A whole page pasted in a code fence with no file tags: the commonest way a
+/// small model gets a build right and the format wrong. Only a single complete
+/// document counts, so an explanation with a snippet is never written to disk.
+pub fn bare_document(text: &str) -> Option<String> {
+    if text.contains("<vibe:") {
+        return None;
+    }
+    let mut blocks = Vec::new();
+    let mut open: Option<String> = None;
+    for line in text.lines() {
+        match (line.trim_start().starts_with("```"), open.as_mut()) {
+            (true, Some(_)) => blocks.extend(open.take()),
+            (true, None) => open = Some(String::new()),
+            (false, Some(b)) => {
+                b.push_str(line);
+                b.push('\n');
+            }
+            (false, None) => {}
+        }
+    }
+    let mut pages = blocks.into_iter().filter(|b| {
+        let l = b.trim().to_ascii_lowercase();
+        (l.starts_with("<!doctype html") || l.starts_with("<html")) && l.ends_with("</html>") && l.len() > 200
+    });
+    let page = pages.next()?;
+    pages.next().is_none().then_some(page)
+}
+
+/// What the user asked for before the messages still being sent. A long project
+/// forgets its own requirements otherwise, and rebuilds over them.
+pub fn earlier_asks(history: &[serde_json::Value], keep: usize) -> String {
+    let old = history.len().saturating_sub(keep);
+    let asks: Vec<String> = history[..old]
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .filter_map(|m| m["content"].as_str())
+        .filter_map(|c| c.lines().find(|l| !l.trim().is_empty()))
+        .map(|l| format!("- {}", l.trim().chars().take(160).collect::<String>()))
+        .collect();
+    if asks.is_empty() {
+        return String::new();
+    }
+    let newest = asks[asks.len().saturating_sub(12)..].join("\n");
+    format!("# Asked for earlier in this project (still wanted unless changed since)\n{newest}\n\n")
+}
+
 /// Parse a full assistant message into file operations plus the leftover prose.
 pub fn parse_turn(text: &str) -> ParsedTurn {
     let mut ops = Vec::new();
@@ -407,8 +458,84 @@ pub fn build_context_focused(
             "\nNot shown (ask with <vibe:read> if you need one): {}\n",
             omitted.join(", ")
         ));
+        // What is inside them, so the model calls what exists instead of
+        // writing a second copy. Never more than a twentieth of the budget.
+        let mut room = budget / 20;
+        for path in &omitted {
+            let Some((_, body)) = files.iter().find(|(p, _)| p == path) else { continue };
+            let names = outline(path, body);
+            if names.is_empty() {
+                continue;
+            }
+            let line = format!("  {path} defines: {}\n", names.join(", "));
+            if line.len() > room {
+                break;
+            }
+            room -= line.len();
+            out.push_str(&line);
+        }
     }
     out
+}
+
+/// The names a source file defines, in order. A line scan, not a parser: it
+/// only has to tell a model what it may call.
+fn outline(path: &str, body: &str) -> Vec<String> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "js" | "mjs" | "jsx" | "ts" | "tsx" | "html" | "py" | "rs" | "swift" | "kt" | "dart" | "go" | "gd" | "cs"
+    ) {
+        return vec![];
+    }
+    const HEADS: [&str; 10] =
+        ["function ", "class ", "def ", "fn ", "func ", "fun ", "struct ", "enum ", "interface ", "type "];
+    const BEFORE: [&str; 7] = ["export ", "default ", "async ", "pub ", "public ", "private ", "static "];
+    let mut names: Vec<String> = Vec::new();
+    for line in body.lines() {
+        // Nested definitions are not something another file can call. Scripts
+        // inside a page are usually indented once or twice.
+        let indent = line.len() - line.trim_start().len();
+        if indent > if ext == "html" { 6 } else { 4 } {
+            continue;
+        }
+        let mut t = line.trim_start();
+        while let Some(rest) = BEFORE.iter().find_map(|p| t.strip_prefix(p)) {
+            t = rest;
+        }
+        let ident = |s: &str| s.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '$').collect::<String>();
+        let name = if let Some(rest) = HEADS.iter().find_map(|h| t.strip_prefix(h)) {
+            ident(rest.trim_start_matches('*'))
+        } else if indent == 0 {
+            // `const draw = () => {}`, `export const STATE = {}`
+            match ["const ", "let ", "var "].iter().find_map(|h| t.strip_prefix(h)) {
+                Some(rest) => ident(rest),
+                None => continue,
+            }
+        } else {
+            continue;
+        };
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+        if names.len() == 24 {
+            break;
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    #[test]
+    fn an_omitted_file_is_listed_with_what_it_defines() {
+        let big = format!("export function drawShip(c) {{\n    const inner = 1;\n}}\nexport const SPEED = 4;\nclass Rock {{}}\n{}", "// pad\n".repeat(400));
+        let files = vec![("index.html".to_string(), "<p>hi</p>".to_string()), ("game.js".to_string(), big)];
+        let out = build_context(&files, "index.html", 1200);
+        assert!(out.contains("game.js defines: drawShip, SPEED, Rock"), "{out}");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1712,5 +1839,31 @@ const s = "<vibe:not-a-tag>";
         assert!(p2.contains("<h1>hi</h1>"), "the model must receive real source");
         assert!(p2.contains("requestAnimationFrame"));
         assert!(p2.contains("60fps"));
+    }
+}
+
+#[cfg(test)]
+mod salvage_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_complete_page_is_salvaged() {
+        let page = format!("<!DOCTYPE html>\n<html><body>{}</body></html>", "<p>x</p>".repeat(40));
+        let reply = format!("Here you go:\n```html\n{page}\n```\nDone.");
+        assert_eq!(bare_document(&reply).unwrap().trim(), page);
+        assert!(bare_document("Use this:\n```html\n<button>Go</button>\n```").is_none());
+        assert!(bare_document(&format!("{reply}\n{reply}")).is_none());
+        assert!(bare_document(&format!("<vibe:read path=\"a\"/>\n{reply}")).is_none());
+        assert!(bare_document(&format!("```html\n{}", &page[..100])).is_none());
+    }
+
+    #[test]
+    fn earlier_requests_outlive_the_window() {
+        let h: Vec<serde_json::Value> = (0..6)
+            .map(|i| serde_json::json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content": format!("msg {i}\nmore")}))
+            .collect();
+        let out = earlier_asks(&h, 3);
+        assert!(out.contains("- msg 0") && out.contains("- msg 2") && !out.contains("msg 4") && !out.contains("msg 1"), "{out}");
+        assert_eq!(earlier_asks(&h, 10), "");
     }
 }

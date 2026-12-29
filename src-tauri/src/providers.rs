@@ -991,17 +991,52 @@ async fn attempt_chat(
     let mut last: Option<ProviderError> = None;
     // Replaying a local request makes the machine read the whole prompt again.
     let tries = if is_local(&o.route) { 1 } else { MAX_ATTEMPTS };
+    let mut o = o.clone();
+    let mut capped = false;
+    let mut msgs = msgs.to_vec();
+    let mut blinded = false;
 
     for attempt in 0..tries {
         if cancel.load(Ordering::Relaxed) {
             return Ok(StreamStats { attempts: attempt + 1, ..Default::default() });
         }
         let mut produced = 0usize;
-        let r = stream_chat(http, key, msgs, o, cancel.clone(), |c| {
-            if let Chunk::Text(t) = &c { produced += t.len(); }
+        // Its own stop flag, so a looping reply can be cut off without reading
+        // as the user pressing Stop. Stop itself is passed through.
+        let halt = Arc::new(AtomicBool::new(false));
+        let relay = {
+            let (user, halt) = (cancel.clone(), halt.clone());
+            tokio::spawn(async move {
+                while !user.load(Ordering::Relaxed) {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                halt.store(true, Ordering::Relaxed);
+            })
+        };
+        let mut repeats = RepeatWatch::default();
+        let r = stream_chat(http, key, &msgs, &o, halt.clone(), |c| {
+            match &c {
+                Chunk::Text(t) => {
+                    produced += t.len();
+                    if repeats.push(t) { halt.store(true, Ordering::Relaxed); }
+                }
+                Chunk::Reasoning(t) => {
+                    if repeats.push(t) { halt.store(true, Ordering::Relaxed); }
+                }
+                _ => {}
+            }
             sink(c);
         })
         .await;
+        relay.abort();
+        if repeats.looping {
+            return Err(ProviderError {
+                status: None,
+                retry_after: None,
+                message: "The model started repeating itself, so it was stopped. Try again, lower the temperature, or pick a larger model.".into(),
+                transport: false,
+            });
+        }
 
         match r {
             Ok(mut st) => {
@@ -1019,6 +1054,21 @@ async fn attempt_chat(
                         emitted: produced,
                         ..Default::default()
                     });
+                }
+                // The catalog said it could see; no host that serves it can.
+                if !blinded && attempt + 1 < tries && refuses_images(&e) {
+                    blinded = true;
+                    crate::agent::apply_vision_policy(&mut msgs, false, 0);
+                    sink(Chunk::Status("This model is not accepting images right now. Sending the request without them.".into()));
+                    last = Some(e);
+                    continue;
+                }
+                if let Some(cap) = affordable_cap(&e, &o).filter(|_| !capped && attempt + 1 < tries) {
+                    capped = true;
+                    o.max_tokens = cap;
+                    sink(Chunk::Status(format!("Not enough credit for a full-length reply. Retrying with a {cap}-token limit.")));
+                    last = Some(e);
+                    continue;
                 }
                 if !e.retryable() || attempt + 1 >= tries {
                     last = Some(e);
@@ -1040,6 +1090,66 @@ async fn attempt_chat(
     }
 
     Err(last.unwrap_or_else(|| ProviderError::transport("The request failed.")))
+}
+
+/// Notices a reply that has stopped saying anything new: the last 4,000 bytes
+/// are one stretch of up to 200 bytes over and over.
+#[derive(Default)]
+struct RepeatWatch {
+    tail: Vec<u8>,
+    unchecked: usize,
+    looping: bool,
+}
+
+const REPEAT_SPAN: usize = 4_000;
+
+impl RepeatWatch {
+    fn push(&mut self, text: &str) -> bool {
+        if self.looping {
+            return true;
+        }
+        self.tail.extend_from_slice(text.as_bytes());
+        self.unchecked += text.len();
+        if self.tail.len() > REPEAT_SPAN * 2 {
+            self.tail.drain(..self.tail.len() - REPEAT_SPAN);
+        }
+        if self.unchecked >= 500 && self.tail.len() >= REPEAT_SPAN {
+            self.unchecked = 0;
+            let t = &self.tail[self.tail.len() - REPEAT_SPAN..];
+            self.looping = (1..=200).any(|p| t[p..] == t[..t.len() - p]);
+        }
+        self.looping
+    }
+}
+
+fn refuses_images(e: &ProviderError) -> bool {
+    let l = e.message.to_lowercase();
+    matches!(e.status, Some(400) | Some(404) | Some(415) | Some(422))
+        && (l.contains("support image input") || l.contains("does not support image") || l.contains("image input is not supported"))
+}
+
+/// A provider that reserves credit for the longest possible reply refuses the
+/// whole request when the balance can't cover it (402). A shorter limit often
+/// goes through. Returns the limit to retry with, if this is that failure.
+fn affordable_cap(e: &ProviderError, o: &ChatOptions) -> Option<u32> {
+    if e.status != Some(402) || is_local(&o.route) {
+        return None;
+    }
+    let l = e.message.to_lowercase();
+    if !(l.contains("max_tokens") || l.contains("can only afford") || l.contains("maximum cost")) {
+        return None;
+    }
+    let said = l
+        .split("can only afford")
+        .nth(1)
+        .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).find(|d| !d.is_empty()))
+        .and_then(|d| d.parse::<u32>().ok());
+    let cap = match said {
+        Some(n) => (n as u64 * 9 / 10) as u32,
+        None => 8_000,
+    };
+    // Too little to write a file with: better to say so than to truncate at once.
+    (cap >= 1_000 && (o.max_tokens == 0 || cap < o.max_tokens)).then_some(cap)
 }
 
 fn short(s: &str) -> String {
@@ -1382,11 +1492,21 @@ pub fn friendly(raw: &str) -> String {
     let msg = serde_json::from_str::<Value>(raw)
         .ok()
         .and_then(|v| {
-            v.pointer("/error/message")
+            let m = v
+                .pointer("/error/message")
                 .or_else(|| v.pointer("/error/0/message"))
                 .or_else(|| v.get("message"))
-                .and_then(|x| x.as_str())
-                .map(|s| s.to_string())
+                .and_then(|x| x.as_str())?
+                .to_string();
+            // OpenRouter's "Provider returned error" says nothing; the reason
+            // is in the upstream body it carries along.
+            let raw = v.pointer("/error/metadata/raw").and_then(|x| x.as_str()).unwrap_or("");
+            if raw.is_empty() {
+                return Some(m);
+            }
+            let who = v.pointer("/error/metadata/provider_name").and_then(|x| x.as_str()).unwrap_or("the provider");
+            let why: String = raw.chars().take(300).collect();
+            Some(format!("{m} ({who}: {why})"))
         })
         .unwrap_or_else(|| raw.chars().take(400).collect());
 
@@ -2306,6 +2426,42 @@ mod tests {
         assert_eq!(u32::from_le_bytes(w[4..8].try_into().unwrap()), 36 + 480);
         assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 480);
         assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 24000);
+    }
+
+    #[test]
+    fn a_stuck_stream_is_noticed_and_ordinary_code_is_not() {
+        let mut w = RepeatWatch::default();
+        assert!((0..400).any(|_| w.push("and then the same again. ")));
+        let mut w = RepeatWatch::default();
+        assert!((0..2_000).all(|i| !w.push(&format!("const tile{i} = {};\n", i % 7))));
+        let mut w = RepeatWatch::default();
+        assert!(!w.push(&"0,0,0,0,0,0,0,0,0,0,\n".repeat(60)), "a short empty level map is not a loop");
+    }
+
+    #[test]
+    fn a_refusal_of_images_is_recognised_and_nothing_else() {
+        assert!(refuses_images(&ProviderError::http(404, None, "404 Not Found: No endpoints found that support image input")));
+        assert!(!refuses_images(&ProviderError::http(404, None, "404: model not found")));
+        assert!(!refuses_images(&ProviderError::http(429, None, "does not support image")));
+    }
+
+    #[test]
+    fn an_unaffordable_reply_is_retried_shorter_and_only_then() {
+        let o = ChatOptions { route: "openrouter".into(), ..Default::default() };
+        let e = ProviderError::http(402, None, "402: This request requires more credits, or fewer max_tokens. You requested up to 65536 tokens, but can only afford 12000.");
+        assert_eq!(affordable_cap(&e, &o), Some(10_800));
+        let vague = ProviderError::http(402, None, "402: This request's maximum cost exceeds your available credits.");
+        assert_eq!(affordable_cap(&vague, &o), Some(8_000));
+        let broke = ProviderError::http(402, None, "402: fewer max_tokens. can only afford 90");
+        assert_eq!(affordable_cap(&broke, &o), None);
+        assert_eq!(affordable_cap(&ProviderError::http(402, None, "402: Insufficient credits"), &o), None);
+        assert_eq!(affordable_cap(&ProviderError::http(429, None, "can only afford 5000"), &o), None);
+    }
+
+    #[test]
+    fn the_upstream_reason_behind_a_provider_error_is_shown() {
+        let m = friendly(r#"{"error":{"message":"Provider returned error","metadata":{"raw":"image too large","provider_name":"Acme"}}}"#);
+        assert!(m.contains("Acme: image too large"), "{m}");
     }
 
     #[test]

@@ -48,6 +48,8 @@ export const S = {
   blank: false,
   // Automatic repairs sent for the current request. Bounded in main.js.
   healRounds: 0,
+  // The last playtest report of the main preview.
+  playtest: null,
   history: { can_undo: false, can_redo: false, undo_label: '', redo_label: '' },
 };
 
