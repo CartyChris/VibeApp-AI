@@ -1,39 +1,24 @@
-# Test build of the Mac download. It publishes nothing: the DMG stays on this run's page as an artifact.
-name: Mac download test
+# Does the window fill on macOS 27? Publishes nothing.
+name: Mac download window test
 on:
   push:
     branches: ['build/mac-1.6.0']
+permissions: { contents: read, actions: read }
 concurrency: { group: mac, cancel-in-progress: true }
-permissions:
-  contents: read
-  actions: read
 jobs:
-  test:
-    strategy: { fail-fast: false, matrix: { os: [xcode-27, macos-26, macos-15] } }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  window:
+    strategy: { fail-fast: false, matrix: { first: [new, old] } }
+    runs-on: xcode-27
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
-        with: { name: VibeApp-AI-1.6.0-mac, path: new, run-id: 53213595395, github-token: '${{ github.token }}' }   # the build this branch made at 45e2f23
-      - name: Check the disk image and compare it with 1.5.0
-        run: |
-          set -euo pipefail
-          (cd new && shasum -a 256 -c SHA256SUMS.txt)
+        with: { name: VibeApp-AI-1.6.0-mac, path: dl, run-id: 53213595395, github-token: '${{ github.token }}' }
+      - run: |
           curl -fsSL -o old.dmg https://github.com/CartyChris/VibeApp-AI/releases/download/v1.5.0/VibeApp-AI-1.5.0.dmg
-          hdiutil verify -quiet new/*.dmg && echo "@@ image verifies"
-          mkdir mo mn; hdiutil attach -quiet -nobrowse -readonly -mountpoint mo old.dmg; hdiutil attach -quiet -nobrowse -readonly -mountpoint mn new/*.dmg
-          for m in mo mn; do (cd $m && find . -not -path './.*' | sort) > $m.txt; A="$m/VibeApp AI.app"
-            echo "@@ $m $(defaults read "$PWD/$A/Contents/Info.plist" CFBundleShortVersionString) min $(defaults read "$PWD/$A/Contents/Info.plist" LSMinimumSystemVersion) $(lipo -archs "$A/Contents/MacOS/vibeapp-ai")"
-            codesign --verify --deep --strict "$A" && echo "@@ $m signature ok"; codesign -dv "$A" 2>&1 | grep -E "Signature|Identifier"; otool -l "$A/Contents/MacOS/vibeapp-ai" | grep -A4 LC_BUILD_VERSION; otool -L "$A/Contents/MacOS/vibeapp-ai" | tail -n +2 | sort > $m.libs; done
-          diff mo.txt mn.txt && echo "@@ same files"; diff <(awk '{print $1}' mo.libs) <(awk '{print $1}' mn.libs) && echo "@@ same libraries"
-      - name: Install from the image, open it and look
-        run: |
-          set -euo pipefail
-          cp -R "mn/VibeApp AI.app" /Applications/
-          open "/Applications/VibeApp AI.app"; sleep 25
-          pgrep -fl "/Applications/VibeApp AI.app/Contents/MacOS"; screencapture -x s1.png
-          osascript -e 'tell application "System Events" to get name of every window of (first process whose name contains "ibe")' || true
-          sleep 20; pgrep -f "/Applications/VibeApp AI.app/Contents/MacOS" >/dev/null && echo "@@ still open after 45 s"
-          ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i vibe && exit 1 || echo "@@ no crash report"
-          sips -Z 1100 -s format jpeg -s formatOptions 45 s1.png --out s1.jpg >/dev/null
-          echo "@@IMG s1"; base64 -i s1.jpg | fold -w 4000; echo "@@END"
+          mkdir mo mn; hdiutil attach -quiet -nobrowse -readonly -mountpoint mo old.dmg; hdiutil attach -quiet -nobrowse -readonly -mountpoint mn dl/*.dmg
+          look() { screencapture -x $1.png; sips -Z 700 -s format jpeg -s formatOptions 35 $1.png --out $1.jpg >/dev/null; echo "@@IMG $1"; base64 -i $1.jpg | fold -w 4000; echo "@@END"; echo "@@ $1 $(stat -f %z $1.jpg)"; }
+          try() { rm -rf "/Applications/VibeApp AI.app"; cp -R "$2/VibeApp AI.app" /Applications/; open "/Applications/VibeApp AI.app"
+            sleep 12; look $1-12; sleep 18; look $1-30; sleep 40; look $1-70; ps aux | grep -iE "webkit|vibeapp" | grep -v grep | awk '{print $3,$4,$10,$11,$12,$13}' | head
+            osascript -e 'quit app "VibeApp AI"' || pkill vibeapp-ai; sleep 4; }
+          if [ ${{ matrix.first }} = new ]; then try new mn; try old mo; try again mn; else try old mo; try new mn; fi
+          log show --last 6m --style compact --predicate 'process == "vibeapp-ai" OR process CONTAINS "WebKit"' 2>/dev/null | grep -iE "error|fault|crash|terminated|unable|denied" | cut -c1-260 | sort | uniq -c | sort -rn | head -30
