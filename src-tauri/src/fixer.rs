@@ -118,7 +118,7 @@ pub fn resolve(groups: &mut [Group], files: &[(String, String)]) {
 }
 
 /// The repair request. `None` means there is nothing wrong to report.
-pub fn fix_prompt(groups: &[Group], blank: bool, files: &[(String, String)]) -> Option<String> {
+pub fn fix_prompt(groups: &[Group], blank: bool, files: &[(String, String)], wiring: &[crate::verify::Issue]) -> Option<String> {
     if groups.is_empty() && !blank {
         return None;
     }
@@ -160,7 +160,9 @@ pub fn fix_prompt(groups: &[Group], blank: bool, files: &[(String, String)]) -> 
     let mut named: Vec<&str> = groups.iter().map(|g| g.file.as_str()).filter(|f| !f.is_empty()).collect();
     named.sort_unstable();
     named.dedup();
-    let mut found = Vec::new();
+    // A script that never loads throws nothing of its own, so how the files fit
+    // together is often the whole answer to a blank page.
+    let mut found = wiring.to_vec();
     for (p, body) in files {
         if named.is_empty() || named.contains(&p.as_str()) {
             found.extend(crate::verify::check_file(p, body));
@@ -255,7 +257,7 @@ mod tests {
 
     #[test]
     fn a_healthy_preview_produces_no_request() {
-        assert!(fix_prompt(&[], false, &[]).is_none());
+        assert!(fix_prompt(&[], false, &[], &[]).is_none());
     }
 
     #[test]
@@ -266,7 +268,7 @@ mod tests {
         ]);
         let files = vec![("index.html".to_string(), "<p>\nlet = 1;\n</p>".to_string())];
         resolve(&mut g, &files);
-        let p = fix_prompt(&g, false, &files).unwrap();
+        let p = fix_prompt(&g, false, &files, &[]).unwrap();
         assert!(p.contains("index.html:2"), "{p}");
         assert!(p.contains(">     2 | let = 1;"), "{p}");
         assert!(p.contains("fired 2 times"));
@@ -276,14 +278,14 @@ mod tests {
 
     #[test]
     fn a_blank_page_with_no_errors_is_still_worth_reporting() {
-        let p = fix_prompt(&[], true, &[]).unwrap();
+        let p = fix_prompt(&[], true, &[], &[]).unwrap();
         assert!(p.contains("rendered nothing"));
     }
 
     #[test]
     fn a_long_list_says_what_it_left_out() {
         let errs: Vec<_> = (0..12).map(|i| err(&format!("e{}", "x".repeat(i)), "a.js", i + 1)).collect();
-        let p = fix_prompt(&group(&errs), false, &[]).unwrap();
+        let p = fix_prompt(&group(&errs), false, &[], &[]).unwrap();
         assert!(p.contains("4 more distinct errors"), "{p}");
     }
 
@@ -293,8 +295,16 @@ mod tests {
             ("a.js".to_string(), "function a() {\n".to_string()),
             ("b.js".to_string(), "function b() {\n".to_string()),
         ];
-        let p = fix_prompt(&group(&[err("boom", "a.js", 1)]), false, &files).unwrap();
+        let p = fix_prompt(&group(&[err("boom", "a.js", 1)]), false, &files, &[]).unwrap();
         assert!(p.contains("a.js:1 — "), "{p}");
         assert!(!p.contains("b.js"), "{p}");
+    }
+
+    #[test]
+    fn a_blank_page_is_explained_by_the_file_that_was_never_written() {
+        let files = vec![("index.html".to_string(), "<script src=\"game.js\"></script>".to_string())];
+        let wiring = crate::wiring::check(&files, |_| None);
+        let p = fix_prompt(&[], true, &files, &wiring).unwrap();
+        assert!(p.contains("game.js") && p.contains("not in the project"), "{p}");
     }
 }

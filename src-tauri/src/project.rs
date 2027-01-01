@@ -520,6 +520,69 @@ pub fn replace_in_file(id: &str, rel: &str, find: &str, to: &str) -> Result<()> 
     Ok(())
 }
 
+/// The same few lines in several places: show where, and what sits above each,
+/// because the line above is usually what makes the next anchor unique.
+fn ambiguous(n: usize, body: &str, at: &[usize]) -> String {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut s = format!(
+        "that text appears {n} times — the edit is ambiguous. \
+         Include a few more surrounding lines so the anchor is unique. It is at:"
+    );
+    for &i in at.iter().take(4) {
+        let above = lines[..i.min(lines.len())].iter().rev().find(|l| !l.trim().is_empty());
+        s.push_str(&format!("\n  line {}", i + 1));
+        if let Some(a) = above {
+            s.push_str(&format!(", below `{}`", a.trim().chars().take(100).collect::<String>()));
+        }
+    }
+    s
+}
+
+/// The lines of the file most like an anchor that matched nothing.
+///
+/// A model that is told only "not found" quotes the same wrong text again, or
+/// gives up and rewrites the whole file. The usual cause is one changed word:
+/// an edit from earlier in the same reply, or a line recalled from memory. So
+/// it is shown the real text. This never decides where an edit goes; the next
+/// attempt must still match exactly.
+fn nearest(body: &str, find: &str) -> String {
+    const MOST: usize = 12;
+    fn words(l: &str) -> std::collections::HashSet<&str> {
+        l.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$').filter(|w| !w.is_empty()).collect()
+    }
+    let want: Vec<_> = find.lines().filter(|l| !l.trim().is_empty()).take(MOST).map(|l| (l.trim(), words(l))).collect();
+    let lines: Vec<&str> = body.lines().collect();
+    if want.is_empty() || lines.is_empty() || lines.len() > 20_000 {
+        return String::new();
+    }
+    let have: Vec<_> = lines.iter().map(|l| (l.trim(), words(l))).collect();
+    let alike = |(a, aw): &(&str, std::collections::HashSet<&str>), (b, bw): &(&str, std::collections::HashSet<&str>)| -> f32 {
+        if a == b {
+            return 1.0;
+        }
+        let both = aw.intersection(bw).count() as f32;
+        both / (aw.len().max(bw.len()).max(1) as f32)
+    };
+    let score = |at: usize| -> f32 {
+        want.iter().enumerate().map(|(k, w)| have.get(at + k).map_or(0.0, |h| alike(w, h))).sum::<f32>() / want.len() as f32
+    };
+    let Some((at, best)) = (0..lines.len()).map(|i| (i, score(i))).max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))) else {
+        return String::new();
+    };
+    // Below this the "closest" lines are a coincidence, and would mislead.
+    if best < 0.34 {
+        return String::new();
+    }
+    let end = (at + want.len()).min(lines.len());
+    let shown: Vec<String> = lines[at..end].iter().map(|l| l.chars().take(300).collect()).collect();
+    format!(
+        " The closest text in the file now is line{} {}:\n{}",
+        if end - at == 1 { "" } else { "s" },
+        if end - at == 1 { format!("{}", at + 1) } else { format!("{}-{end}", at + 1) },
+        shown.join("\n")
+    )
+}
+
 fn leading_ws(s: &str) -> &str {
     &s[..s.len() - s.trim_start().len()]
 }
@@ -535,14 +598,15 @@ pub fn replace_once(body: &str, find: &str, to: &str) -> std::result::Result<Str
     match body.matches(find).count() {
         1 => return Ok(body.replacen(find, to, 1)),
         n if n > 1 => {
-            return Err(format!(
-                "that text appears {n} times — the edit is ambiguous. \
-                 Include a few more surrounding lines so the anchor is unique."
-            ))
+            let at: Vec<usize> = body.match_indices(find).map(|(i, _)| body[..i].matches('\n').count()).collect();
+            return Err(ambiguous(n, body, &at));
         }
         _ => {}
     }
-    let not_found = || "the text to replace was not found. Quote it exactly as it appears, including whitespace.".to_string();
+    let not_found = || format!(
+        "the text to replace was not found. Quote it exactly as it appears, including whitespace.{}",
+        nearest(body, find)
+    );
     let want: Vec<&str> = find.lines().collect();
     let first = want.iter().position(|l| !l.trim().is_empty()).ok_or_else(not_found)?;
     let last = want.iter().rposition(|l| !l.trim().is_empty()).ok_or_else(not_found)?;
@@ -558,13 +622,7 @@ pub fn replace_once(body: &str, find: &str, to: &str) -> std::result::Result<Str
     let at = match hits.as_slice() {
         [one] => *one,
         [] => return Err(not_found()),
-        many => {
-            return Err(format!(
-                "that text appears {} times — the edit is ambiguous. Include a few more \
-                 surrounding lines so the anchor is unique.",
-                many.len()
-            ))
-        }
+        many => return Err(ambiguous(many.len(), body, many)),
     };
     let end_line = at + want.len() - 1;
     let from = starts[at];
@@ -798,9 +856,24 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<(usize, u64)> {
 }
 
 pub fn snapshot(id: &str, label: &str) -> Result<Snapshot> {
-    let sid = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
-    let dst = snaps_dir(id).join(&sid);
-    fs::create_dir_all(&dst)?;
+    // Two restore points can be taken in the same millisecond. Sharing a name
+    // merged the second into the first, so Undo brought back the wrong version.
+    let root = snaps_dir(id);
+    fs::create_dir_all(&root)?;
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+    let mut sid = stamp.clone();
+    let mut n = 0;
+    let dst = loop {
+        let dst = root.join(&sid);
+        match fs::create_dir(&dst) {
+            Ok(()) => break dst,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 999 => {
+                n += 1;
+                sid = format!("{stamp}-{n:03}"); // still sorts after the one before it
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     let (files, bytes) = copy_tree(&files_dir(id), &dst.join("files"))?;
     let s = Snapshot {
         id: sid,
@@ -1306,6 +1379,38 @@ mod replace_tests {
         assert!(replace_once(body, "  x = 1; \n", "z").unwrap_err().contains("2 times"));
         assert!(replace_once(body, "x = 2;", "z").unwrap_err().contains("not found"), "words must match");
         assert!(replace_once(body, "\n\n", "z").is_err());
+    }
+
+    #[test]
+    fn a_rejected_edit_is_shown_the_text_it_nearly_matched() {
+        let body = "let s = 0;\nfunction addScore(points, player) {\n  s += points;\n}\n";
+        let why = replace_once(body, "function addScore(points) {\n  s += points;\n", "x").unwrap_err();
+        assert!(why.contains("lines 2-3") && why.contains("function addScore(points, player) {"), "{why}");
+        // Nothing alike: inventing a neighbour would send the model the wrong way.
+        let why = replace_once(body, "const banner = render();", "x").unwrap_err();
+        assert!(!why.contains("closest"), "{why}");
+        // Repeated text says where each copy is.
+        let why = replace_once("a() {\n  go();\n}\nb() {\n  go();\n}\n", "  go();", "x").unwrap_err();
+        assert!(why.contains("2 times") && why.contains("line 2, below `a() {`") && why.contains("line 5"), "{why}");
+    }
+
+    #[test]
+    fn restore_points_taken_in_the_same_instant_are_kept_apart() {
+        let id = format!("test-{}", uuid::Uuid::new_v4());
+        super::write_file(&id, "a.js", "0").unwrap();
+        let taken: Vec<String> = (0..25).map(|i| {
+            super::write_file(&id, "a.js", &i.to_string()).unwrap();
+            super::snapshot(&id, "x").unwrap().id
+        }).collect();
+        let mut sorted = taken.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, taken, "distinct, and in the order they were taken");
+        for (i, sid) in taken.iter().enumerate() {
+            super::restore_raw(&id, sid).unwrap();
+            assert_eq!(super::read_file(&id, "a.js").unwrap(), i.to_string());
+        }
+        let _ = std::fs::remove_dir_all(super::dir(&id));
     }
 }
 

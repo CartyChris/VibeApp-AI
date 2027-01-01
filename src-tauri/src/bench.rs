@@ -73,6 +73,7 @@ fn bench_hot_paths() {
             std::hint::black_box((a11y::audit(p, s), offline::audit(p, s), i18n::audit(p, s), verify::check_file(p, s)));
         }
     }));
+    r("wiring::check (whole project)", median_ms(5, || { std::hint::black_box(crate::wiring::check(&files, |p| project::read_file(&id, p).ok())); }));
     r("perf::audit_many", median_ms(5, || { std::hint::black_box(perf::audit_many(&files)); }));
     r("preview::inject entry", median_ms(9, || { std::hint::black_box(preview::inject(&page, "")); }));
     r("preview::serve entry", median_ms(9, || { std::hint::black_box(preview::serve(&id, "index.html")); }));
@@ -94,7 +95,7 @@ fn bench_hot_paths() {
         message: format!("TypeError: x{} is undefined", k % 7), source: "index.html".into(), line: 100 + k % 7, col: 3, stack: String::new() }).collect();
     r("fixer group+prompt (300 errors)", median_ms(9, || {
         let g = fixer::group(&errs);
-        std::hint::black_box(fixer::fix_prompt(&g, false, &files));
+        std::hint::black_box(fixer::fix_prompt(&g, false, &files, &[]));
     }));
     // A 200 KB reply arriving in 5-byte chunks, journalled the way chat_send does.
     let head = project::TurnJournal { stream: "s".into(), ask: "a".into(), ..Default::default() };

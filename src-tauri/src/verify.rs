@@ -176,6 +176,11 @@ fn unbalanced(src: &str, allow_regex: bool) -> Option<(usize, String)> {
     })
 }
 
+/// `None` when every bracket in this script closes.
+pub fn balanced(src: &str) -> Option<(usize, String)> {
+    unbalanced(src, true)
+}
+
 /// Extract the bodies of every `<script>` block that is real JavaScript.
 fn script_bodies(html: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();

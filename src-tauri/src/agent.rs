@@ -79,6 +79,27 @@ fn attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Did the last `added` bytes of `full` finish a file operation?
+///
+/// Most providers stream a few characters at a time, so a closing tag arrives
+/// in pieces. Looking for it inside one chunk found it only on hosts that send
+/// big chunks, and files appeared in the preview only when the reply ended.
+pub fn closed_block(full: &str, added: usize) -> bool {
+    /// The longest tag that ends a block, less the byte that completes it.
+    const REACH: usize = "</vibe:replace>".len() - 1;
+    let fresh = full.len().saturating_sub(added);
+    let tail = &full[floor_char_boundary(full, fresh.saturating_sub(REACH))..];
+    if ["</vibe:write>", "</vibe:replace>", "</vibe:delete>", "</vibe:rename>"].iter().any(|t| tail.contains(t)) {
+        return true;
+    }
+    // `<vibe:delete path="old.js" />` closes itself. The tag can be any length,
+    // so look back from the `/>` to what it belongs to.
+    let Some(end) = tail.rfind("/>").map(|i| full.len() - tail.len() + i) else { return false };
+    full[..end].rfind('<').is_some_and(|i| {
+        full[i..].starts_with("<vibe:delete") || full[i..].starts_with("<vibe:rename")
+    })
+}
+
 /// Body of a `<vibe:NAME>…</vibe:NAME>` pair inside a replace block.
 fn inner(body: &str, name: &str) -> Option<String> {
     let open = format!("<vibe:{name}>");
@@ -1164,6 +1185,27 @@ mod tests {
         assert!(!small.contains("vibe:shell"));
         assert!(small.contains("visibilitychange"), "a small model building a game gets the game rules");
         assert!(!compact_prompt("utility", "iPhone", "CTX").contains("visibilitychange"));
+    }
+
+    #[test]
+    fn a_file_is_seen_to_finish_however_finely_the_reply_is_chopped() {
+        let reply = "Hi.\n<vibe:write path=\"a.js\">\nlet é = 1;\n</vibe:write>\n<vibe:replace path=\"a.js\">\n\
+                     <vibe:find>\nx\n</vibe:find>\n<vibe:to>\n<br />\n</vibe:to>\n</vibe:replace>\n\
+                     <vibe:delete path=\"some/long/path/to/an/old-file.js\" />\nDone.";
+        for size in [1, 2, 3, 5, 9, 400] {
+            let (mut full, mut closes) = (String::new(), 0);
+            let all: Vec<char> = reply.chars().collect();
+            for c in all.chunks(size) {
+                let c: String = c.iter().collect();
+                let before = parse_turn(&full).ops.len();
+                full.push_str(&c);
+                let (closed, now) = (closed_block(&full, c.len()), parse_turn(&full).ops.len());
+                assert!(closed || now == before, "size {size}: a finished block went unnoticed at {full:?}");
+                closes += closed as usize;
+            }
+            assert!(closes > 0 && closes < 60, "size {size}: {closes}");
+        }
+        assert!(!closed_block("a </vibe:to> b <br />", 6), "nothing that ends a file operation");
     }
 
     #[test]

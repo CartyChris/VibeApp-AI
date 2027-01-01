@@ -1503,6 +1503,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(target_os = "macos"), ignore = "reads plists with macOS plutil")]
     fn a_mac_app_bundle_is_inspected_from_its_resources_and_binary() {
         let root = scratch();
         let app = root.join("Acme.app/Contents");

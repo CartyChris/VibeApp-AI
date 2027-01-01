@@ -163,7 +163,13 @@ pub fn build_slot(pid: &str, run: &str, slot: &mut Slot, text: &str) -> Result<(
             slot.issues.push(format!("{}:{} — {}", i.path, i.line, i.message));
         }
     }
+    // An entry that cannot start loses to one that can, however tidy it reads.
+    let wired = crate::wiring::check(&files, |p| fs::read_to_string(dir.join(p)).ok());
+    slot.issues.extend(wired.iter().map(|i| format!("{}:{} — {}", i.path, i.line, i.message)));
     slot.score = quality::score_project(&files).0;
+    if !wired.is_empty() {
+        slot.score = slot.score.min(40);
+    }
     let paths: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
     slot.entry = crate::agent::pick_entry(&paths).unwrap_or_else(|| "index.html".into());
     slot.files = cs.changes.iter().filter(|c| c.ok()).count();

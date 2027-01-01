@@ -181,7 +181,19 @@ impl ProviderError {
         if matches!(self.status, Some(402) | Some(429) | Some(413)) {
             return true;
         }
+        // By the time this is asked, waiting has been tried. A provider that is
+        // down or overloaded says nothing about anyone else's model.
+        if self.status.is_some_and(|s| s >= 500) {
+            return true;
+        }
         let l = self.message.to_lowercase();
+        // Reached, then silent: that is the model, not the user's connection.
+        if self.transport && (l.contains("stalled") || l.contains("overloaded")) {
+            return true;
+        }
+        if self.status == Some(404) && ["model", "deprecated", "retired", "no longer"].iter().any(|w| l.contains(w)) {
+            return true;
+        }
         l.contains("insufficient")
             || l.contains("credit")
             || l.contains("quota")
@@ -204,6 +216,8 @@ impl ProviderError {
             Some(408) | Some(409) | Some(425) | Some(429)
                 | Some(500) | Some(502) | Some(503) | Some(504)
                 | Some(520) | Some(522) | Some(524)
+                // Anthropic's "overloaded", which several gateways pass through.
+                | Some(529)
         )
     }
 }
@@ -2292,6 +2306,16 @@ mod tests {
         assert!(!ProviderError::http(401, None, "Invalid API key").should_handoff());
         assert!(!ProviderError::http(400, None, "messages: field required").should_handoff());
         assert!(!ProviderError::transport("connection reset").should_handoff());
+
+        // A provider that is down or overloaded: wait, then let another finish.
+        assert!(ProviderError::http(529, None, "Overloaded").retryable());
+        for status in [500, 502, 503, 529] {
+            assert!(ProviderError::http(status, None, "Overloaded").should_handoff(), "{status}");
+        }
+        assert!(ProviderError::transport("The model sent nothing for 90s — connection stalled.").should_handoff());
+        // A model that was retired fails for that model only.
+        assert!(ProviderError::http(404, None, "The model `x` has been deprecated").should_handoff());
+        assert!(!ProviderError::http(404, None, "Not Found").should_handoff());
     }
 
     #[test]

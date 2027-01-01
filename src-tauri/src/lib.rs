@@ -47,6 +47,7 @@ pub mod review;
 pub mod runner;
 pub mod vault;
 pub mod verify;
+mod wiring;
 pub mod wrap;
 
 use providers::{ChatMessage, ChatOptions, Chunk};
@@ -529,6 +530,15 @@ fn turn_files(pid: &str) -> Vec<(String, String)> {
     let mut files = context_files(pid);
     staging::overlay_pending(pid, &mut files);
     files
+}
+
+/// Files that do not fit together: see `wiring`. Engines have their own build,
+/// which reports its own errors.
+fn wiring_issues(pid: &str, kind: &str, files: &[(String, String)]) -> Vec<verify::Issue> {
+    if ["godot", "unity", "unreal", "vork"].contains(&kind) {
+        return Vec::new();
+    }
+    wiring::check(files, |p| project::read_live(pid, p).ok())
 }
 
 /// Answer `<vibe:read>` from the same view the turn's context came from.
@@ -1116,6 +1126,7 @@ async fn chat_send(
     let live_mode = apply_mode == "live" && auto_apply;
     let mode_for_task = apply_mode.clone();
     let ask_text = focus.clone();
+    let project_kind = proj.kind.clone();
     let started_at = project::now();
     let model_id = req.model.clone();
 
@@ -1134,7 +1145,10 @@ async fn chat_send(
     if providers::is_local(&req.route) && !local_handoff {
         // Someone running a model on their own machine has not agreed to send
         // the project elsewhere because it stumbled.
-        handoff_chain.retain(|m| m.starts_with("local/"));
+        // Any server on this machine counts, including one they added themselves.
+        handoff_chain.retain(|m| {
+            m.starts_with("local/") || providers::is_local(&catalog::route_for(m, catalog::lookup_cached(m).as_ref()))
+        });
     }
     let resume_from = req.resume_from.clone();
     // Room for tool results in one round: a quarter of what the model's window
@@ -1251,6 +1265,14 @@ async fn chat_send(
         let mut staged: Option<staging::ChangeSet> = None;
         let mut issues_left: Vec<verify::Issue> = Vec::new();
         let mut memory_note: Option<String> = None;
+        // How the files fitted together before this turn, so that only what it
+        // broke is put to the model.
+        let wired_before = if want_verify {
+            wiring_issues(&pid, &project_kind, &turn_files(&pid))
+        } else {
+            Vec::new()
+        };
+        let broken_wiring = || wiring::new_since(&wired_before, wiring_issues(&pid, &project_kind, &turn_files(&pid)));
 
         // Each pass streams a reply; if the model was cut off we append a
         // continuation turn and go again, so a long file always completes.
@@ -1279,12 +1301,12 @@ async fn chat_send(
             let res = providers::stream_chat_resilient(
                 &http, &key, &turn, &opts, cancel.clone(), |c| match c {
                     Chunk::Text(t) => {
-                        // A closing tag in this chunk means a file block just
-                        // completed, which is the only moment live apply can
-                        // safely act. Checking the chunk avoids re-parsing the
+                        // A tag that closed just now means a file block is
+                        // complete, which is the only moment live apply can
+                        // safely act. Checking the tail avoids re-parsing the
                         // whole accumulated reply on every token.
-                        let closed = t.contains("</vibe:");
                         full.push_str(&t);
+                        let closed = agent::closed_block(&full, t.len());
                         deltas.send("text", t);
 
                         // Crash safety: the reply exists on disk from here on,
@@ -1526,9 +1548,10 @@ async fn chat_send(
 
                     // ---- verify what landed, and let it fix itself once ----
                     if want_verify && !repaired && !cancel.load(Ordering::Relaxed) {
-                        let issues = verify::check_written(&applied.written, |p| {
+                        let mut issues = verify::check_written(&applied.written, |p| {
                             project::read_file(&pid, p).ok()
                         });
+                        issues.extend(broken_wiring());
                         if let Some(fix) = verify::repair_prompt(&issues, &applied.errors) {
                             repaired = true;
                             deltas.send("status", format!(
@@ -1558,6 +1581,7 @@ async fn chat_send(
                         issues_left = verify::check_written(&applied.written, |p| {
                             project::read_file(&pid, p).ok()
                         });
+                        issues_left.extend(broken_wiring());
                     }
                     break;
                 }
@@ -1961,7 +1985,8 @@ fn doctor_report(id: String, errors: Vec<fixer::RuntimeError>, blank: bool) -> D
     let files = context_files(&id);
     let mut groups = fixer::group(&errors);
     fixer::resolve(&mut groups, &files);
-    let prompt = fixer::fix_prompt(&groups, blank, &files);
+    let kind = project::load(&id).map(|p| p.kind).unwrap_or_default();
+    let prompt = fixer::fix_prompt(&groups, blank, &files, &wiring_issues(&id, &kind, &files));
     DoctorReport { groups, prompt }
 }
 
@@ -2497,6 +2522,19 @@ fn audit_run(id: String) -> AuditReport {
             groups.push(AuditGroup { id: id.into(), title: title.into(), issues });
         }
     };
+
+    // Files that do not fit together stop the app from starting at all.
+    let kind = project::load(&id).map(|p| p.kind).unwrap_or_default();
+    add("wiring", "Files that fit together", wiring_issues(&id, &kind, &files)
+        .into_iter()
+        .map(|i| AuditIssue {
+            path: i.path,
+            line: i.line,
+            severity: "blocker".into(),
+            message: i.message,
+            fix: "Nothing that depends on it works until this is fixed.".into(),
+        })
+        .collect());
 
     // Accessibility — only HTML has a document to check.
     let mut a11y_issues = Vec::new();
