@@ -39,6 +39,19 @@ export function safeAreaCSS(dev, orientation) {
  * Build a device frame element containing an iframe.
  * Returns { frame, iframe, apply } — `apply` re-lays-out after a resize.
  */
+/* A phone draws its clock and home bar dark over a light app. The page reports
+   what lies under each edge; find the phone it belongs to, since the wall shows
+   several at once. */
+window.addEventListener('message', e => {
+  if (e.data?.__vibe !== 1 || e.data.type !== 'vitals') return;
+  for (const f of document.querySelectorAll('.device iframe')) {
+    if (f.contentWindow !== e.source) continue;
+    const d = f.closest('.device');
+    d.dataset.top = e.data.payload?.top || '';
+    d.dataset.bottom = e.data.payload?.bottom || '';
+  }
+});
+
 export function buildDevice(opts) {
   const {
     dev,

@@ -7,7 +7,7 @@ import { S, on, emit, saveSettings, loadModels, loadProjects, openProject,
          refreshFiles, persistChat, loadKeys, anyKey, currentModel, model,
          isFree, isVariable, isFreeRouter, previewURL, refreshSpend } from './store.js';
 import { PANELS, icon, playPreview } from './panels.js';
-import { findings, summary, fixPrompt } from './playtest.js';
+import { findings, summary, fixPrompt, isOffstage } from './playtest.js';
 import { kindIcon } from './icons.js';
 import './panels2.js';
 import './appearance.js';
@@ -423,6 +423,16 @@ async function ensureProject() {
   return S.project;
 }
 
+/** Give the open project a kit's library. Its own files are left alone. */
+async function addKit(id, label) {
+  if (!S.project) return err('Open a project first.');
+  const wrote = await guard(() => call('starter_add', { id: S.project.id, starter: id }), 'Adding the kit');
+  if (!wrote) return;
+  await refreshFiles();
+  await refreshHistory();
+  ok(wrote.length ? `${label} added. The AI will build with it from your next message.` : `${label} is already in this project.`);
+}
+
 /**
  * Continue the last reply with a different model, from the exact character it
  * stopped at. The new text lands in the SAME message so the file blocks
@@ -780,7 +790,7 @@ function paintModelFilters() {
     host.append(el('button', {
       class: 'chip' + (modelFilter === o ? ' on' : '') + (o === 'Free' ? ' free-chip' : ''),
       text: o,
-      style: o === 'Free' && modelFilter === 'Free' ? 'color:#4ade80;border-color:#4ade80;background:rgba(74,222,128,.14)' : '',
+      style: o === 'Free' && modelFilter === 'Free' ? 'color:var(--free);border-color:var(--free);background:color-mix(in srgb, var(--free) 14%, transparent)' : '',
       onclick: () => { modelFilter = o; paintModelList(); },
     }));
   }
@@ -997,7 +1007,7 @@ function paintModelList() {
             el('span', { text: m.context ? `${(m.context / 1000).toFixed(0)}K context` : 'local agent' }))),
         el('div', { class: 'mp' },
           free ? el('div', { class: 'free', text: '$0' }) : el('div', { text: priceLabel(m) }),
-          el('div', { style: { opacity: .5, fontSize: '10px' },
+          el('div', { style: { opacity: .7, fontSize: '11px' },
                       text: m.route === 'cli' ? 'your plan' : free ? 'no cost' : 'in / out per 1M' }))));
     }
   }
@@ -1201,8 +1211,19 @@ async function newProject() {
   });
   if (!name) return;
 
+  // Something that already works beats a blank page, above all for a small model.
+  const fits = (await call('starters_list').catch(() => [])).filter(s => s.kinds.includes(kind));
+  let starter = '';
+  if (fits.length) {
+    starter = await askChoice('How should it start?', [
+      ...fits.map(s => ({ id: s.id, icon: s.id === 'arcade' ? 'game' : 'layers', label: `${s.label} (recommended)`, hint: s.hint })),
+      { id: 'blank', icon: 'file', label: 'Blank', hint: 'Nothing but your description. The AI writes everything from scratch.' },
+    ], { help: 'The kit works offline and adds nothing to download.' });
+    if (!starter) return;
+  }
+
   const p = await guard(
-    () => call('project_create', { name, kind, emoji: '' }), 'Creating');
+    () => call('project_create', { name, kind, emoji: '', starter: starter === 'blank' ? '' : starter }), 'Creating');
   if (!p) return;
   $('#projectSheet').hidden = true;
   await loadProjects();
@@ -1212,7 +1233,9 @@ async function newProject() {
   await persistChat();
   renderMessages();
   $('#prompt')?.focus();
-  ok(`${p.name} is ready — describe what you want and it appears on the simulator.`);
+  ok(starter && starter !== 'blank'
+    ? `${p.name} is running on the simulator. Say what it should become.`
+    : `${p.name} is ready — describe what you want and it appears on the simulator.`);
 }
 
 async function importProject() {
@@ -1266,7 +1289,7 @@ function wirePreviewMessages() {
   const repaint = coalesce();
   window.addEventListener('message', e => {
     const d = e.data;
-    if (!d || d.__vibe !== 1) return;
+    if (!d || d.__vibe !== 1 || isOffstage(e.source)) return;
     // An arena entry is not the user's project. Its panel listens for itself.
     if (String(d.path || '').startsWith('/__arena/')) return;
     const p = d.payload || {};
@@ -1552,6 +1575,8 @@ function palette() {
       cmd('puzzle', 'Plug-ins', 'Install or create one', () => emit('show-panel', 'plugins')),
       cmd('gear', 'Setup', 'Engines, languages, local models, tools', () => emit('show-panel', 'setup')),
       cmd('box', 'Asset Vault', 'Saved models, textures and sounds', () => emit('show-panel', 'vault')),
+      cmd('layers', 'Add the App kit to this project', 'Tabs, lists, sheets, charts and saving, for the AI to build with', () => addKit('app', 'The App kit')),
+      cmd('game', 'Add the Arcade kit to this project', 'Controls, sound, particles and screens for 2D games', () => addKit('arcade', 'The Arcade kit')),
       cmd('layers', 'Feature Kits', 'Reuse part of one app in another', () => emit('show-panel', 'kits')),
       cmd('net', 'AI Providers', 'Any OpenAI-compatible API, incl. uncensored models', () => emit('show-panel', 'providers')),
       cmd('phone', 'Android Emulator', 'Open this app in a real Android emulator', () => emit('android-emulator')),

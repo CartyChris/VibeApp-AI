@@ -7,7 +7,7 @@ import { S, on, emit, saveSettings, refreshFiles, updateProject, previewURL,
          loadModels, isFree, isVariable, isFreeRouter, model } from './store.js';
 import { renderStage, buildDevice, screenSize, insets, deviceGroups, deviceById } from './sim.js';
 import { icon } from './icons.js';
-import { runPlaytest } from './playtest.js';
+import { runPlaytest, checkFit, fitSizes } from './playtest.js';
 
 export const PANELS = [];
 const reg = p => { PANELS.push(p); return p; };
@@ -23,7 +23,12 @@ export async function playPreview() {
   // A hidden panel has no size, so nothing in it could be tapped.
   preview.root.classList.add('probing');
   try {
-    S.playtest = await runPlaytest(frame);
+    const report = await runPlaytest(frame);
+    // A canvas game scales itself, and loading four more copies would stall it.
+    if (report && !report.failed && !report.canvas && S.project) {
+      report.fit = await checkFit(previewURL(false), fitSizes(S.devices || [], S.settings?.device_id));
+    }
+    S.playtest = report;
   } finally {
     preview.root.classList.remove('probing');
   }

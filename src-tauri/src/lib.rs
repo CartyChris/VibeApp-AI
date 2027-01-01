@@ -46,6 +46,7 @@ pub mod trace;
 pub mod review;
 pub mod runner;
 pub mod vault;
+mod starters;
 pub mod verify;
 mod wiring;
 pub mod wrap;
@@ -236,7 +237,7 @@ fn projects_list() -> Vec<project::Project> {
 }
 
 #[tauri::command]
-fn project_create(name: String, kind: String, emoji: String) -> R<project::Project> {
+fn project_create(name: String, kind: String, emoji: String, starter: Option<String>) -> R<project::Project> {
     let mut p = e(project::create(&name, &kind, &emoji))?;
     // A 3D or engine project starts from a working template, not a blank page.
     if engines::is_engine_kind(&kind) {
@@ -250,8 +251,28 @@ fn project_create(name: String, kind: String, emoji: String) -> R<project::Proje
             p.entry = "build/web/index.html".into();
         }
         e(project::save(&p))?;
+    } else if let Some(id) = starter.filter(|s| !s.is_empty()) {
+        e(starters::add(&id, &p.name, &project::files_dir(&p.id), true))?;
+        p.entry = "index.html".into();
+        e(project::save(&p))?;
     }
     Ok(p)
+}
+
+/// The starting points on offer. See `starters`.
+#[tauri::command]
+fn starters_list() -> Vec<starters::Starter> {
+    starters::all()
+}
+
+/// Put a kit's library into a project that already exists. Undoable, and none
+/// of the project's own files change.
+#[tauri::command(async)]
+fn starter_add(id: String, starter: String) -> R<Vec<String>> {
+    refuse_if_unapplied(&id, "adding a kit")?;
+    let p = e(project::load(&id))?;
+    e(staging::checkpoint(&id, "Before adding a kit"))?;
+    e(starters::add(&starter, &p.name, &project::files_dir(&id), false))
 }
 
 #[tauri::command]
@@ -801,6 +822,7 @@ fn build_turn(
             if !engines::is_engine_kind(&proj.kind) {
                 p.push_str(agent::PLAYTEST_NOTE);
             }
+            p.push_str(&starters::prompt_block(|f| project::live_dir(pid).join(f).is_file()));
             p
         }
     };
@@ -3577,7 +3599,10 @@ fn suggest_book(id: String) -> SuggestBook {
     if b.pages.is_empty() {
         // A project that already has files gets improvements, not pitches for
         // a different app. This is the imported-app case.
-        let page = if context_files(&id).is_empty() {
+        // A kit's example is not the user's app yet, so it still gets ideas.
+        let only_a_kit = project::live_dir(&id).join("vibe-kit").is_dir()
+            && project::load_chat(&id).as_array().is_none_or(|c| c.is_empty());
+        let page = if only_a_kit || context_files(&id).is_empty() {
             let kind = project::load(&id).map(|p| p.kind).unwrap_or_else(|_| "mobile".into());
             suggest::starter_page(&kind)
         } else {
@@ -4230,7 +4255,7 @@ pub fn run() {
             keys_status, key_set, key_delete, key_test,
             models_list, devices_list, handoff_chain,
             stack_layers, stack_layer, stack_sanitize, stack_preset, stack_tools, stack_describe,
-            projects_list, project_create, project_get, project_save, project_delete,
+            projects_list, project_create, starters_list, starter_add, project_get, project_save, project_delete,
             project_import, project_export_zip, project_dir,
             files_list, file_read, file_write, file_delete, file_rename,
             snapshot_create, snapshot_list, snapshot_restore, snapshot_diff,

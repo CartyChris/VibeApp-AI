@@ -45,7 +45,7 @@ reg({
       chips.append(el('button', {
         class: 'chip' + (freeOnly ? ' on' : ''),
         html: '● Free only',
-        style: freeOnly ? 'color:#4ade80;border-color:#4ade80;background:rgba(74,222,128,.14)' : '',
+        style: freeOnly ? 'color:var(--free);border-color:var(--free);background:color-mix(in srgb, var(--free) 14%, transparent)' : '',
         onclick: () => { freeOnly = !freeOnly; paint(); },
       }));
     };
@@ -98,7 +98,7 @@ reg({
             el('span', { class: 'muted tnum', style: { fontSize: '11px' },
                          text: `${(m.context / 1000).toFixed(0)}K ctx` }),
             el('span', { class: 'grow' }),
-            el('span', { class: free ? 'tnum' : 'muted tnum', style: free ? 'color:#4ade80;font-weight:650;font-size:11.5px' : 'font-size:11.5px',
+            el('span', { class: free ? 'tnum' : 'muted tnum', style: free ? 'color:var(--free);font-weight:650;font-size:11.5px' : 'font-size:11.5px',
                          text: priceLabel(m) }),
             el('button', { class: 'btn sm', text: 'Use', onclick: async () => {
               await saveSettings({ chat_model: m.id, provider: m.route === 'google' ? 'google' : 'openrouter' });
@@ -479,7 +479,7 @@ reg({
         tb.append(el('tr', {},
           el('td', { text: r.method }),
           el('td', { style: { maxWidth: '380px', overflow: 'hidden', textOverflow: 'ellipsis' }, title: r.url, text: r.url }),
-          el('td', { style: bad ? 'color:#fb7185' : 'color:#34d399', text: r.status ? String(r.status) : (r.pending ? '…' : 'failed') }),
+          el('td', { style: bad ? 'color:var(--err)' : 'color:var(--ok)', text: r.status ? String(r.status) : (r.pending ? '…' : 'failed') }),
           el('td', { class: 'tnum', text: r.ms != null ? `${r.ms} ms` : '' })));
       }
       t.append(tb); body.append(t);
@@ -856,7 +856,7 @@ reg({
       body.append(el('div', { class: 'stat-grid' },
         el('div', { class: 'stat' }, el('div', { class: 'sv', text: money(total) }), el('div', { class: 'sl', text: 'Total spend' })),
         el('div', { class: 'stat' }, el('div', { class: 'sv', text: String(rows.length) }), el('div', { class: 'sl', text: 'Calls' })),
-        el('div', { class: 'stat' }, el('div', { class: 'sv', style: 'color:#4ade80', text: String(freeCalls) }), el('div', { class: 'sl', text: 'Free calls' })),
+        el('div', { class: 'stat' }, el('div', { class: 'sv', style: 'color:var(--free)', text: String(freeCalls) }), el('div', { class: 'sl', text: 'Free calls' })),
         el('div', { class: 'stat' }, el('div', { class: 'sv', text: tokens(tin) }), el('div', { class: 'sl', text: 'Tokens in' })),
         el('div', { class: 'stat' }, el('div', { class: 'sv', text: tokens(tout) }), el('div', { class: 'sl', text: 'Tokens out' }))));
 
@@ -888,7 +888,7 @@ reg({
         tb.append(el('tr', {},
           el('td', { text: m }), el('td', { class: 'tnum', text: e.calls }),
           el('td', { class: 'tnum', text: tokens(e.tin) }), el('td', { class: 'tnum', text: tokens(e.tout) }),
-          el('td', { class: 'tnum', style: e.cost === 0 ? 'color:#4ade80' : '', text: e.cost === 0 ? 'free' : money(e.cost) })));
+          el('td', { class: 'tnum', style: e.cost === 0 ? 'color:var(--free)' : '', text: e.cost === 0 ? 'free' : money(e.cost) })));
       }
       t.append(tb); body.append(t);
     });

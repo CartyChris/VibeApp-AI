@@ -161,12 +161,30 @@ pub const RUNTIME_SHIM: &str = r#"<script>(function(){
       w: window.innerWidth, h: window.innerHeight,
       dpr: window.devicePixelRatio || 1,
       orientation: window.innerWidth > window.innerHeight ? 'landscape' : 'portrait',
-      title: document.title || ''
+      title: document.title || '', top: shade(2), bottom: shade(window.innerHeight - 3)
     });
+  };
+  // Is the page light or dark along this edge? The phone draws its clock and
+  // home bar in the opposite. Empty when only a picture could say.
+  var shade = function(y){
+    try {
+      for (var n = document.elementFromPoint(window.innerWidth * .2, y); n; n = n.parentElement) {
+        if (/^(CANVAS|IMG|VIDEO)$/.test(n.tagName)) return '';
+        var s = getComputedStyle(n), m = (s.backgroundColor.match(/[\d.]+/g) || []).map(Number);
+        if (s.backgroundImage !== 'none' && m[3] === 0) return '';
+        if (m.length < 3 || (m.length > 3 && m[3] < .5)) continue;
+        if (/^color/.test(s.backgroundColor)) m = m.map(function(v){ return v * 255; });
+        return .299 * m[0] + .587 * m[1] + .114 * m[2] > 150 ? 'light' : 'dark';
+      }
+    } catch(e){}
+    return '';
   };
   window.addEventListener('load', report);
   window.addEventListener('resize', report);
   setTimeout(report, 60);
+  // A new screen or theme can change what the clock sits on.
+  window.addEventListener('click', function(){ setTimeout(report, 320); }, true);
+  setTimeout(report, 1200);
 
   // --- frame-rate sampling for the game/perf readout ---
   var frames = 0, last = performance.now();
@@ -247,16 +265,19 @@ fn insets_css(query: &str) -> String {
 @supports(padding:env(safe-area-inset-top)){{:root{{--sat:{t}px}}}}</style>\
 <script>(function(){{var I={{top:{t},right:{r},bottom:{b},left:{l}}};\
 window.__safeArea=I;\
-/* Rewrite env(safe-area-inset-*) in author stylesheets to the emulated values. */\
-var fix=function(){{try{{for(var i=0;i<document.styleSheets.length;i++){{var ss=document.styleSheets[i];var rules;\
-try{{rules=ss.cssRules}}catch(e){{continue}}if(!rules)continue;\
-for(var j=0;j<rules.length;j++){{var r=rules[j];if(!r.style)continue;\
-for(var k=0;k<r.style.length;k++){{var p=r.style[k];var v=r.style.getPropertyValue(p);\
-if(v&&v.indexOf('safe-area-inset')>-1){{\
-var nv=v.replace(/env\\(\\s*safe-area-inset-(top|right|bottom|left)\\s*(,[^)]*)?\\)/g,\
-function(_,side){{return I[side]+'px'}});\
-r.style.setProperty(p,nv,r.style.getPropertyPriority(p))}}}}}}}}}}catch(e){{}}}};\
+/* Rewrite env(safe-area-inset-*) in the page's own styles to the emulated values. \
+   Whole declarations, because in a shorthand (padding, inset) the longhands read as \
+   empty; and every nested rule, because media queries hold as much layout as the top level. */\
+var E=/env\\(\\s*safe-area-inset-(top|right|bottom|left)\\s*(,(?:[^()]|\\([^()]*\\))*)?\\)/g;\
+var put=function(s){{if(s&&s.cssText.indexOf('safe-area-inset')>-1)s.cssText=s.cssText.replace(E,function(_,side){{return I[side]+'px'}})}};\
+var walk=function(rules){{for(var i=0;i<rules.length;i++){{try{{put(rules[i].style);if(rules[i].cssRules)walk(rules[i].cssRules)}}catch(e){{}}}}}};\
+var fix=function(){{for(var i=0;i<document.styleSheets.length;i++){{try{{walk(document.styleSheets[i].cssRules)}}catch(e){{}}}}\
+var own=document.querySelectorAll('[style*=\"safe-area-inset\"]');for(i=0;i<own.length;i++)put(own[i].style)}};\
 document.addEventListener('DOMContentLoaded',fix);window.addEventListener('load',fix);setTimeout(fix,50);setTimeout(fix,300);\
+/* Styles a script adds later. */\
+if(window.MutationObserver){{var soon=0;new MutationObserver(function(list){{for(var i=0;i<list.length;i++)for(var j=0;j<list[i].addedNodes.length;j++){{\
+var n=list[i].addedNodes[j];if(/^(STYLE|LINK)$/.test(n.nodeName)||(n.getAttribute&&/safe-area-inset/.test(n.getAttribute('style')||''))){{\
+if(n.nodeName==='LINK')n.addEventListener('load',fix);if(!soon)soon=setTimeout(function(){{soon=0;fix()}},0);return}}}}}}).observe(document.documentElement,{{childList:true,subtree:true}})}}\
 }})();</script>",
         t = g("sat"),
         r = g("sar"),

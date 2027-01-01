@@ -238,6 +238,93 @@
     return report;
   }
 
+  /* ---- does the first screen fit this size? ---- */
+
+  // The nearest box that scrolls on this axis, the page itself included.
+  function scroller(n, y){
+    for (var p = n.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      var o = getComputedStyle(p)[y ? 'overflowY' : 'overflowX'];
+      if (/auto|scroll/.test(o) && (y ? p.scrollHeight > p.clientHeight + 1 : p.scrollWidth > p.clientWidth + 1)) return p;
+    }
+    var d = document.scrollingElement || document.documentElement;
+    if (/hidden|clip/.test(getComputedStyle(document.body)[y ? 'overflowY' : 'overflowX'])) return null;
+    return (y ? d.scrollHeight > innerHeight + 1 : d.scrollWidth > innerWidth + 1) ? d : null;
+  }
+  // [r, g, b, a] as 0-255 and 0-1. WebKit writes some colours as color(srgb …), in 0-1.
+  function rgba(s){
+    var n = (String(s).match(/-?[\d.]+(?:e-?\d+)?/g) || []).map(Number);
+    if (/^color[(]srgb/.test(s)) return [n[0] * 255, n[1] * 255, n[2] * 255, n.length > 3 ? n[3] : 1];
+    return /^rgb/.test(s) ? [n[0], n[1], n[2], n.length > 3 ? n[3] : 1] : null;
+  }
+  function light(c){
+    var f = [0, 1, 2].map(function(i){ var v = c[i] / 255; return v <= .03928 ? v / 12.92 : Math.pow((v + .055) / 1.055, 2.4); });
+    return .2126 * f[0] + .7152 * f[1] + .0722 * f[2];
+  }
+  // How far text stands out from what is behind it, or null where that can't be
+  // known: a picture, a gradient, glass, or something see-through.
+  function contrast(n){
+    var s = getComputedStyle(n), ink = rgba(s.color);
+    if (!ink || ink[3] < 1 || s.webkitTextFillColor !== s.color || (s.textShadow && s.textShadow !== 'none')) return null;
+    for (var p = n; p; p = p.parentElement) {
+      var q = getComputedStyle(p);
+      if (q.backgroundImage !== 'none' || +q.opacity < 1 || (q.backdropFilter && q.backdropFilter !== 'none') || q.mixBlendMode !== 'normal') return null;
+      if (p !== n && q.position !== 'static' && p.querySelector(':scope > canvas, :scope > img, :scope > video')) return null;
+      var bg = rgba(q.backgroundColor);
+      if (!bg) return null;
+      if (bg[3] >= 1) { var a = light(ink), b = light(bg); return (Math.max(a, b) + .05) / (Math.min(a, b) + .05); }
+      if (bg[3] > 0) return null;
+      if (q.position === 'fixed' || q.position === 'absolute') return null; // what it floats over is unknown
+    }
+    return null;
+  }
+
+  function fit(){
+    var out = [], safe = window.__safeArea || {top: 0, right: 0, bottom: 0, left: 0};
+    var say = function(kind, who, more){ if (out.length < 24 && !out.some(function(o){ return o.kind === kind && o.who === who; })) out.push({kind: kind, who: who, more: more || ''}); };
+    var d = document.scrollingElement || document.documentElement;
+    if (d.scrollWidth > innerWidth + 2 && !/hidden|clip/.test(getComputedStyle(document.body).overflowX + getComputedStyle(document.documentElement).overflowX)) {
+      var wide = [].filter.call(document.body.querySelectorAll('*'), function(n){ return n.getBoundingClientRect().right > innerWidth + 2 && visible(n); });
+      say('wide', wide.length ? label(wide[wide.length - 1]) : 'the page');
+    }
+    var modal = document.querySelector('dialog[open], [aria-modal="true"]');
+    [].forEach.call(document.querySelectorAll(SELECTOR + ',input,select,textarea'), function(n){
+      var r = n.getBoundingClientRect(), s = getComputedStyle(n);
+      if (n.disabled || r.width < 8 || r.height < 8 || s.visibility === 'hidden' || +s.opacity === 0 || s.pointerEvents === 'none' || (modal && !modal.contains(n))) return;
+      for (var p = n.parentElement; p; p = p.parentElement) { var o = getComputedStyle(p); if (+o.opacity === 0 || o.visibility === 'hidden') return; }
+      var x = r.left + r.width / 2, y = r.top + r.height / 2, name = label(n);
+      var sx = scroller(n, false), sy = scroller(n, true);
+      // Parked beyond the edge on purpose (a closed drawer) is fully outside;
+      // cut by the edge is not.
+      if (((r.right > innerWidth + 3 && r.left < innerWidth - 4) || (r.left < -3 && r.right > 4)) && !sx) return say('off', name);
+      if (((r.bottom > innerHeight + 3 && r.top < innerHeight - 4) || (r.top < -3 && r.bottom > 4)) && !sy) return say('off', name);
+      if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return;
+      if (!sy && !sx) {
+        var top = document.elementFromPoint(x, y);
+        if (top && top !== n && !n.contains(top) && !top.contains(n) && !(top.control === n || (n.labels && [].some.call(n.labels, function(l){ return l.contains(top); })))) return say('covered', name, label(top));
+      }
+      if (r.top < safe.top - 6 && (!sy || sy.scrollTop === 0)) say('notch', name);
+      else if (!sy && r.bottom > innerHeight - Math.min(safe.bottom, 14)) say('homebar', name);
+      else if (safe.left && !sx && r.left < safe.left - 14 && r.width < innerWidth * .8) say('notch', name);
+      else if (safe.right && !sx && r.right > innerWidth - safe.right + 14 && r.width < innerWidth * .8) say('notch', name);
+      if (/^(BUTTON|A)$/.test(n.tagName) && s.textOverflow !== 'ellipsis' && n.scrollWidth > n.clientWidth + 2 && /hidden|clip/.test(s.overflowX)) say('cut', name);
+    });
+    [].forEach.call(document.body.querySelectorAll('*'), function(n){
+      if (/^(SCRIPT|STYLE|OPTION|CANVAS|svg)$/i.test(n.tagName) || n.ownerSVGElement || n.disabled || n.closest('[disabled],[aria-disabled="true"]')) return;
+      var own = [].some.call(n.childNodes, function(c){ return c.nodeType === 3 && c.textContent.trim().length > 1; });
+      if (!own || !visible(n)) return;
+      var c = contrast(n);
+      if (c !== null && c < 3) say('faint', label(n), c.toFixed(1));
+    });
+    return out;
+  }
+
+  window.addEventListener('message', function(e){
+    if (!e.data || e.data.__vibeCmd !== 'fit' || e.source !== parent) return;
+    var items = null;
+    try { items = fit(); } catch(x){}
+    try { parent.postMessage({__vibe: 1, type: 'fit', payload: items, path: location.pathname}, '*'); } catch(x){}
+  });
+
   var running = false;
   window.addEventListener('message', function(e){
     if (!e.data || e.data.__vibeCmd !== 'playtest' || e.source !== parent || running) return;
