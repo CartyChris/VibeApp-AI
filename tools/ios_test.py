@@ -104,16 +104,12 @@ def start(proj, udid, shot):
     bundle = plistlib.loads((app / "Info.plist").read_bytes())["CFBundleIdentifier"]
     run("xcrun", "simctl", "install", udid, str(app))
     run("xcrun", "simctl", "launch", udid, bundle)
-    until, n, verdict, tmp = time.time() + 120, 0, None, shot.with_suffix(".now.png")
+    until, n, verdict = time.time() + 120, 0, None
     while verdict is None and time.time() < until:
         time.sleep(3)
-        run("xcrun", "simctl", "io", udid, "screenshot", str(tmp))
-        seen, verdict = look(tmp)
-        # Keep the last picture from before the patch went up.
-        if verdict is None or not shot.exists():
-            n = seen
-            tmp.replace(shot)
-    tmp.unlink(missing_ok=True)
+        # The last picture counts: an earlier one can be from before the page loaded.
+        run("xcrun", "simctl", "io", udid, "screenshot", str(shot))
+        n, verdict = look(shot)
     run("xcrun", "simctl", "terminate", udid, bundle)
     return n, verdict or "no answer"
 
