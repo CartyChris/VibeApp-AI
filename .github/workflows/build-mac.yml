@@ -3,13 +3,14 @@ name: Mac download build
 on:
   push:
     branches: ['build/mac-1.6.0']
+concurrency: { group: mac, cancel-in-progress: true }
 permissions:
   contents: read
 env:
   SOURCE: 86df9fd2d2aea59e71530a27e8812faa9a9220ad   # main
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +30,7 @@ jobs:
         with: { name: VibeApp-AI-1.6.0-mac, path: out, compression-level: 0, if-no-files-found: error }
   test:
     needs: build
-    strategy: { fail-fast: false, matrix: { os: [macos-26, macos-15] } }
+    strategy: { fail-fast: false, matrix: { os: [xcode-27, macos-26, macos-15] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
