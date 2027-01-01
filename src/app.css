@@ -925,7 +925,7 @@ table.grid tr:hover td { background: var(--hover); }
 .choice b { display: block; }
 .choice .hint { display: block; margin-top: 1px; }
 .btn.danger {
-  background: color-mix(in srgb, var(--err) 22%, var(--raised) 78%);
+  background: color-mix(in srgb, var(--err) 10%, var(--raised) 90%);
   border-color: color-mix(in srgb, var(--err) 45%, var(--line) 55%);
   color: var(--err-ink);
 }

@@ -78,7 +78,7 @@ reg({
           const added = await guard(() => call('setup_add_no_install_tools'), 'Adding');
           if (added) ok(added.length ? `Added ${added.length} tool servers. Test them in Tools to load their tools.` : 'Already on.');
         } }), el('button', { class: 'btn', text: 'Open Tools', onclick: () => emit('show-panel', 'mcp') }))));
-      out.append(el('div', { class: 'note', text:
+      out.append(el('p', { class: 'hint', text:
         `${st.free_gb != null ? `${st.free_gb.toFixed(1)} GB free on this Mac. ` : ''}`
         + (st.brew ? 'One-click installs use Homebrew; an install that would leave under 3 GB free is refused.'
                    : 'Homebrew is not installed, so each item links to its official download (or install Homebrew from brew.sh).') }));
