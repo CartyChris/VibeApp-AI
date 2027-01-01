@@ -12,7 +12,7 @@ no framework. ~7 MB binary.
 ## 0. Ground rules
 
 1. **Run the tests before and after every change.** `cd src-tauri && cargo test --lib`
-   — 711 tests, all passing. If a test fails after your change, you broke
+   — 715 tests, all passing. If a test fails after your change, you broke
    something, or the test encodes a rule you did not know about. Read the test
    name; they are written as sentences describing the rule.
 2. **Never delete or weaken a test to make it pass.** Several tests exist
@@ -702,7 +702,7 @@ Streaming uses two events: `chat:delta` (kinds: `text`, `reasoning`, `image`,
 ## 7. Verification workflow
 
 ```bash
-python3 tools/check.py                    # frontend + 711 Rust tests + invariants
+python3 tools/check.py                    # frontend + 715 Rust tests + invariants
 npx tauri build --bundles app             # must compile clean
 ./tools/package_dmg.sh                    # signs + packages to ~/Downloads
 ```

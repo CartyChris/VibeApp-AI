@@ -59,7 +59,7 @@ export async function checkFit(base, sizes, { settle = 900, timeout = 6000 } = {
       window.removeEventListener('message', hear);
       offstage.delete(frame.contentWindow);
       box.remove();
-      resolve({ name: size.name, items: items || [] });
+      resolve({ name: size.name, items: items || [], answered: !!items });
     };
     const hear = e => {
       if (e.source === frame.contentWindow && e.data?.__vibe === 1 && e.data.type === 'fit') finish(e.data.payload);
@@ -95,7 +95,7 @@ function fitFindings(fit) {
       seen.get(key).at.push(size.name);
     }
   }
-  const all = (fit || []).length;
+  const all = (fit || []).filter(s => s.answered !== false).length;
   return [...seen.values()].slice(0, 10).map(i => ({ bad: false,
     text: `${FIT_WORDS[i.kind]?.(i.who, i.more) || i.who}${i.at.length === all ? '.' : `, on ${i.at.join(' and ')}.`}` }));
 }
@@ -117,12 +117,22 @@ export function findings(r) {
   return out;
 }
 
+/** How much of the size check really happened: a size that never answered is
+ *  named, not counted as fine. It is no fault of the app's, so not a finding. */
+function sizesSaid(fit) {
+  if (!fit?.length) return '';
+  const silent = fit.filter(s => s.answered === false).map(s => s.name);
+  const done = fit.length - silent.length;
+  return `, ${silent.length ? `${done} of ${fit.length}` : done} screen sizes checked`
+    + (silent.length ? ` (no answer at ${silent.join(', ')})` : '');
+}
+
 /** One line for a status or a card. */
 export function summary(r) {
   if (!r) return 'The preview did not answer.';
   if (r.failed) return `The playtest itself failed: ${r.failed}`;
   const f = findings(r);
-  const did = `${r.tried} control${r.tried === 1 ? '' : 's'} tapped${r.canvas ? ', game input tried' : ''}${r.fit?.length ? `, ${r.fit.length} screen sizes checked` : ''}`;
+  const did = `${r.tried} control${r.tried === 1 ? '' : 's'} tapped${r.canvas ? ', game input tried' : ''}${sizesSaid(r.fit)}`;
   return f.length ? `${did} — ${f.length} problem${f.length === 1 ? '' : 's'}` : `${did} — no problems found`;
 }
 

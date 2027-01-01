@@ -209,7 +209,8 @@ pub fn inject(html: &str, env_script: &str) -> String {
     let probe = format!("<script>{PROBE}</script>");
     let shift = [env_script, RUNTIME_SHIM, &probe].iter().map(|s| s.matches('\n').count()).sum::<usize>();
     let payload = format!("<script>window.__vibeLineShift={shift};</script>{env_script}{RUNTIME_SHIM}{probe}");
-    let lower = html.to_lowercase();
+    // ASCII only: full lowercasing can change how many bytes a letter takes, and these offsets cut the original.
+    let lower = html.to_ascii_lowercase();
 
     if let Some(i) = lower.find("<head>") {
         let mut out = html.to_string();
@@ -316,7 +317,7 @@ pub fn serve_with_query(project_id: &str, path: &str, query: &str) -> (String, V
     // Append after the shim so it wins over anything the page declares.
     match String::from_utf8(body) {
         Ok(s) => {
-            let lower = s.to_lowercase();
+            let lower = s.to_ascii_lowercase();
             let out = match lower.find("</head>") {
                 Some(i) => {
                     let mut o = s.clone();
@@ -627,5 +628,12 @@ mod tests {
         assert!(String::from_utf8(b4).unwrap().contains("Nothing here yet"));
 
         let _ = std::fs::remove_dir_all(project::dir(&id));
+    }
+
+    #[test]
+    fn letters_that_grow_when_lowercased_do_not_move_what_is_injected() {
+        let name = "\u{130}".repeat(40);
+        let out = inject(&format!("<!-- {name} --><HEAD><title>x</title></HEAD>"), "");
+        assert!(out.starts_with(&format!("<!-- {name} --><HEAD><script>")));
     }
 }

@@ -1165,7 +1165,8 @@ pub fn normalize_html_for_ios(html: &str) -> String {
 }
 
 fn find_ci(hay: &str, needle: &str) -> Option<usize> {
-    hay.to_lowercase().find(&needle.to_lowercase())
+    // ASCII only: full lowercasing can change how many bytes a letter takes, and these offsets cut the original.
+    hay.to_ascii_lowercase().find(&needle.to_ascii_lowercase())
 }
 
 // ---------------------------------------------------------------------------
@@ -1918,5 +1919,12 @@ mod tests {
         let p = archive_chat(&id, &serde_json::json!([{"role": "user", "content": "keep me"}])).unwrap();
         assert!(fs::read_to_string(p).unwrap().contains("keep me"));
         let _ = fs::remove_dir_all(dir(&id));
+    }
+
+    #[test]
+    fn letters_that_grow_when_lowercased_do_not_move_the_ios_shim() {
+        let page = format!("<html><head><title>{}</title></head><body></body></html>", "\u{130}".repeat(40));
+        let out = normalize_html_for_ios(&page);
+        assert!(out.contains("</style>\n</head><body></body></html>"), "{out}");
     }
 }

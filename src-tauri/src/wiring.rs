@@ -127,7 +127,7 @@ impl<F: Fn(&str) -> Option<String>> Cx<'_, F> {
                         }
                     } else {
                         let from = at + tag.len();
-                        let upto = body[from..].to_lowercase().find("</script").map_or(body.len(), |i| from + i);
+                        let upto = body[from..].to_ascii_lowercase().find("</script").map_or(body.len(), |i| from + i);
                         let code = body[from..upto].to_string();
                         let mask = mask(&code);
                         scripts.push(Script { path: path.into(), line: line_of(body, from), module, code, mask });
@@ -694,5 +694,12 @@ mod tests {
         bad.dedup();
         println!("{n} scripts, {} reports", bad.len());
         bad.iter().take(40).for_each(|b| println!("  {b}"));
+    }
+
+    #[test]
+    fn letters_that_grow_when_lowercased_do_not_move_the_end_of_a_script() {
+        // A capital dotted I takes two bytes, and three once lowercased.
+        let page = format!("<script>const city = '{}';</script>", "\u{130}".repeat(12));
+        assert!(run(&[("index.html", &page)]).is_empty());
     }
 }

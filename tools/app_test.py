@@ -306,6 +306,10 @@ def main():
         for what, words in (("a button under the camera", '"Menu" sits under the status bar'), ("a button off the edge", '"Save draft" runs off'),
                             ("a button behind something", '"Hidden one" is covered'), ("text too faint to read", '"Nearly invisible words" is hard to read')):
             check(f"finds {what}", words in found, found)
+        said = app.js("""const t = await import('./js/playtest.js');
+            const fit = await t.checkFit('about:blank', [{ name: 'A phone', w: 300, h: 600 }], { timeout: 50 });
+            return t.summary({ tried: 1, errors: [], dead: [], notes: [], fit: [...fit, { name: 'A tablet', items: [], answered: true }] })""")
+        check("a screen size that never answers is not counted as checked", "1 of 2 screen sizes checked (no answer at A phone)" in said, said)
         app.js("window.P = null; addEventListener('message', e => { if (e.data && e.data.type === 'pad') window.P = e.data.v })")
         app.call("file_write", id=p["id"], path="index.html", content=AWKWARD.replace("</body>",
                  "<script>setTimeout(()=>parent.postMessage({type:'pad',v:getComputedStyle(document.getElementById('pad')).paddingTop},'*'),900)</script></body>"))
