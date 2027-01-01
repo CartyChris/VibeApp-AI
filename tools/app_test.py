@@ -12,6 +12,8 @@ import base64
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -23,7 +25,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DRIVER, DISPLAY = 4455, ":91"
+DISPLAY = ":91"
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    DRIVER = s.getsockname()[1]
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # --------------------------------------------------------------------------
@@ -114,7 +119,9 @@ class App:
         env = {k: v for k, v in os.environ.items() if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
         env.update(HOME=home, XDG_DATA_HOME=f"{home}/.local/share", DISPLAY=DISPLAY, TAURI_AUTOMATION="true",
                    TAURI_WEBVIEW_AUTOMATION="true", WEBKIT_DISABLE_COMPOSITING_MODE="1", LIBGL_ALWAYS_SOFTWARE="1")
-        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        # A group of its own, so the driver goes when this does. One left behind
+        # would hand the next run this run's home folder.
+        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "start_new_session": True}
         self.procs = [subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1600x1040x24"], **quiet)]
         time.sleep(1)
         self.procs.append(subprocess.Popen(["dbus-run-session", "--", "WebKitWebDriver", f"--port={DRIVER}"], env=env, **quiet))
@@ -150,7 +157,10 @@ class App:
         except Exception:
             pass
         for p in reversed(self.procs):
-            p.terminate()
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
 
 # Text in the app's own interface that is too close to what it sits on.
@@ -216,6 +226,7 @@ def main():
     app = App(args.binary, home, shots)
     try:
         time.sleep(2)
+        check("the test has a home folder of its own", app.call("projects_list") == [], "another copy of the driver is running")
         app.call("endpoint_save", key="", endpoint={"id": "mock", "name": "Mock", "note": "", "uncensored": False, "keys_url": "",
                                                      "base_url": f"http://127.0.0.1:{server.server_port}/v1"})
         for m in ("busy", "steady"):

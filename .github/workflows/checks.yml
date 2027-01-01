@@ -16,12 +16,14 @@ jobs:
   # The real app on a virtual screen, driven through builds against a scripted model.
   app:
     name: Tests and the running app (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev librsvg2-dev libsoup-3.0-dev xvfb webkit2gtk-driver dbus-x11 fonts-inter
+          sudo apt-get install -y -qq libwebkit2gtk-4.1-dev librsvg2-dev libsoup-3.0-dev xvfb dbus-x11 fonts-inter
+          # Renamed between Ubuntu releases.
+          sudo apt-get install -y -qq webkit2gtk-driver || sudo apt-get install -y -qq webkitgtk-webdriver
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -79,12 +81,7 @@ jobs:
         working-directory: src-tauri
         env:
           VIBE_EXPORT_DIR: /tmp/exports
-      # TEMPORARY: the same exports loaded the old way, to see the difference.
-      - run: |
-          cp -R /tmp/exports /tmp/old && sed -i '' 's/NEEDS_ORIGIN = true/NEEDS_ORIGIN = false/' /tmp/old/*/*/App.swift
-          python3 tools/ios_test.py /tmp/old --shots shots/old
-        continue-on-error: true
-      - run: python3 tools/ios_test.py /tmp/exports --shots shots
+      - run: python3 tools/ios_test.py /tmp/exports --shots shots --control SkyIslands
       - uses: actions/upload-artifact@v4
         if: always()
         with:

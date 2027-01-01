@@ -12,7 +12,7 @@ no framework. ~7 MB binary.
 ## 0. Ground rules
 
 1. **Run the tests before and after every change.** `cd src-tauri && cargo test --lib`
-   — 681 tests, all passing. If a test fails after your change, you broke
+   — 711 tests, all passing. If a test fails after your change, you broke
    something, or the test encodes a rule you did not know about. Read the test
    name; they are written as sentences describing the rule.
 2. **Never delete or weaken a test to make it pass.** Several tests exist
@@ -46,7 +46,9 @@ VibeAppAI/
 │   │   ├── wrap.rs             Exporters: Xcode project, Electron, PWA + simctl
 │   │   ├── bridges.rs          Local CLI agents (Claude Code, Codex, …)
 │   │   ├── staging.rs          Change sets, sandbox preview, undo/redo
-│   │   ├── verify.rs           Static checks on what the model just wrote
+│   │   ├── verify.rs           Static checks on what the model just wrote, one file at a time
+│   │   ├── wiring.rs           Do the files fit together: missing scripts, imports, exports, clashes
+│   │   ├── starters.rs         The App kit and Arcade kit, and what the model is told about them
 │   │   ├── review.rs           Multi-model consensus review
 │   │   ├── skills.rs           Instruction packs: built-ins, import (incl. SKILL.md packs), relevance + gates
 │   │   ├── mcp.rs              MCP client: stdio + streamable HTTP, presets, import, approval, tool prompt
@@ -79,6 +81,7 @@ VibeAppAI/
 │   │   └── state.rs            Settings, paths, path-traversal guard
 │   ├── assets/models_seed.json 94 curated models shipped in the binary
 │   ├── assets/three-r186.zip   three.js r186 (npm sha512-checked) + models/RobotExpressive.glb (CC0)
+│   ├── assets/kit-app, kit-arcade   The two starter kits: a library (`vibe-kit/`) and an example
 │   ├── assets/starter-3d/      The "Sky Islands" 3D starter (index.html, game.js), include_str!'d
 │   └── tauri.conf.json
 ├── src/                        Frontend — served directly, no build step
@@ -106,6 +109,8 @@ VibeAppAI/
 │       └── appearance.js       Appearance panel + rail config
 └── tools/
     ├── check.py                Runs EVERYTHING — frontend, tests, invariants
+    ├── app_test.py             Drives the real app against a scripted model (Linux, WebDriver)
+    ├── ios_test.py             Builds and runs exported Xcode projects on a simulator (Mac)
     ├── build_seed.py           Regenerates models_seed.json from the live OpenRouter catalog
     ├── make_icon.py            Generates the app icon (no image libraries)
     └── package_dmg.sh          Signs + packages the DMG
@@ -502,6 +507,32 @@ Violating these is a bug even if tests pass.
 - The device simulator's screen, status-bar text and bezel are *physical object*
   colours and deliberately do **not** follow the app theme.
 
+**1.6.0 invariants**
+- **A block can close across chunks.** Most providers send a few characters at a time, so look for
+  a finished block with `agent::closed_block(&full, added)`, never in the chunk. Looking in the
+  chunk left live mode writing nothing until the reply ended.
+- **`wiring` follows `verify`'s rule: it may not fire on correct code.** After any change to it run
+  `published_code_raises_no_false_alarms` over a big `node_modules`. What it reports there must be
+  true of a browser (a default import from CommonJS, `export` in a plain script). Only problems the
+  turn itself caused are sent for repair (`new_since`).
+- `replace_once` still never guesses. When an anchor misses, the error quotes the nearest real
+  lines; that text is for the model's next attempt and never decides where an edit goes.
+- `should_handoff` is asked after the retries are spent: 5xx, 529, a stall and a retired model all
+  move to the next model. A dropped connection does not, since the next one would drop too.
+- Restore points taken in the same millisecond get their own folders (`snapshot`). They used to
+  merge, and Undo brought back the wrong version.
+- `vibe-kit/` is generated as far as `is_generated` is concerned: not sent, not audited, never edited.
+  The model reads `starters::prompt_block`, and a test holds every name in it to the library.
+- The preview rewrites `env(safe-area-inset-*)` a whole declaration at a time. Read by longhand, a
+  shorthand such as `padding: env(…) 0` is empty, and the inset was silently dropped.
+- An exported iPhone app is served from `app://localhost` only when it needs to be
+  (`wrap::needs_origin`: modules, an import map or wasm, none of which run from `file://`).
+  Everything else stays on `file://`, because the address is also where its saved data lives.
+- A class used in `src/` needs a rule in `app.css` (`check.py`). `.hint` and `.pill` had none for
+  three releases.
+- Muted text must reach 4.5:1 on every surface of every preset, in light themes too
+  (`tools/app_test.py` reads every word in every panel).
+
 **1.3.0 invariants**
 - Android: `android::open_url` accepts only `http://10.0.2.2:<port>` with no shell
   metacharacters; `boot` accepts only `[A-Za-z0-9_.-]` names. The project server binds
@@ -633,6 +664,9 @@ Violating these is a bug even if tests pass.
 | Add a scaffold for new packaging | `scaffold.rs::export_stack` dispatch + a generator fn |
 | Add a Tauri command | `lib.rs` — define it **and** add it to `generate_handler!` (`check.py` catches a miss) |
 | Change how a turn lands (live/review/sandbox) | `lib.rs::chat_send` apply block + `staging.rs` |
+| Add a check between files | `wiring.rs` — then run it over real packages (see 1.6.0 invariants) |
+| Add a starter kit, or something to one | `starters.rs` + `assets/kit-*`, and its reference text |
+| Add a layout problem to Playtest | `probe.js::fit` + `FIT_WORDS` in `playtest.js` |
 | Add a check on generated code | `verify.rs::check_file` — and prove it cannot fire on correct code |
 | Add a local model runtime | `local.rs::runtimes()` — one row; the rest follows |
 | Change what the reviewers are asked | `review.rs::review_prompt` |
@@ -655,7 +689,7 @@ Violating these is a bug even if tests pass.
 | Add a theme | `theme.js::PRESETS` + `PRESET_LABELS` |
 | Change what a plug-in can contain | `plugins.rs::load` (and `installable` for what an install copies) |
 
-There are 169 Tauri commands. The frontend calls them via `call('name', {args})`
+There are 188 Tauri commands. The frontend calls them via `call('name', {args})`
 in `api.js`. **Top-level args are camelCased automatically; nested struct fields
 are not** (bug #8).
 
@@ -668,7 +702,7 @@ Streaming uses two events: `chat:delta` (kinds: `text`, `reasoning`, `image`,
 ## 7. Verification workflow
 
 ```bash
-python3 tools/check.py                    # frontend + 681 Rust tests + invariants
+python3 tools/check.py                    # frontend + 711 Rust tests + invariants
 npx tauri build --bundles app             # must compile clean
 ./tools/package_dmg.sh                    # signs + packages to ~/Downloads
 ```
@@ -688,6 +722,10 @@ dwarfs all of it; the streaming path (bug #29) was the only real cost.
 the Rust suite, and greps for the mistakes neither catches: a Tauri command
 missing from `generate_handler!`, a hard-coded colour, a path that could
 execute `<vibe:shell>`, a flat context budget.
+
+**The running app**: `python3 tools/app_test.py --shots DIR` after `cargo build`, on Linux with
+`xvfb` and `webkit2gtk-driver`. It builds against a scripted model on localhost, so it costs nothing.
+Add a check there for anything that only shows when the parts meet.
 
 **Verifying the UI without the app**: the frontend runs in a plain browser with
 a stubbed bridge. Copy `src/` somewhere, add a `stub.js` defining
@@ -723,8 +761,8 @@ touches `wrap.rs`, re-run it.
 - **No live-provider integration test.** The transport is tested against a local
   mock provider (`runner.rs`). A real truncation-then-handoff has not been observed
   against a live model.
-- **No frontend test runner.** JS correctness rests on syntax checks and manual
-  verification.
+- **The interface is tested on Linux.** `tools/app_test.py` drives the real app and core in
+  WebKitGTK; the macOS job builds it, runs the tests and opens it, but does not click through it.
 - **Ad-hoc signed, not notarised.** First launch needs right-click → Open, and
   rebuilding changes the signature, which makes macOS re-prompt for Keychain
   access to saved keys.
@@ -750,9 +788,24 @@ JS uses the `el()` helper rather than template strings for DOM construction.
 
 Written so this file alone is enough to continue — no prior conversation needed.
 
-**Green as of last build (1.5.0):** `cargo test --lib` and `tools/check.py` clean,
+**Green as of 1.6.0:** every job in `.github/workflows/checks.yml`, which runs on each pull request.
+
+**As of the last installed build (1.5.0):** `cargo test --lib` and `tools/check.py` clean,
 app installed to `/Applications`, DMG in `~/Downloads`, source and release on GitHub at
 `CartyChris/VibeApp-AI` (MIT).
+
+### What 1.6.0 added
+- **Starter kits**: `starters.rs`, offered in New project and the palette.
+- **Wiring check**: `wiring.rs`, in every turn, the Error Doctor, Audit and Arena.
+- **Playtest at four sizes**: `fit()` in `probe.js`, `checkFit` in `playtest.js`. Canvas games are skipped.
+- **Recovery**: files land as they finish, overloaded models hand over, missed edits are explained,
+  other servers on this Mac count as local for handoff.
+- **Exports**: apps built with modules, the 3D starter included, start on an iPhone.
+- **Readability**: muted, green and amber text across all 29 presets; labels no smaller than 10.5px.
+- **Tests that run the app**: `tools/app_test.py`, `tools/ios_test.py` and the Checks workflow.
+
+Not verified: no live provider was called, and the new screens have been looked at in WebKitGTK,
+not clicked through on a Mac.
 
 ### What 1.5.0 added
 - **Playtest** (`probe.js`, `js/playtest.js`, panel in `panels7.js`): after builds, in

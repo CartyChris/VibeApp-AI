@@ -18,7 +18,7 @@ BEFORE YOU CHANGE ANYTHING:
 
 2. Establish a baseline before you touch code:
       python3 tools/check.py
-   It must print ALL CHECKS PASSED (frontend imports, 681 Rust tests, and the
+   It must print ALL CHECKS PASSED (frontend imports, 711 Rust tests, and the
    invariant greps). If it does not, stop and tell me — do not start changing
    things on top of a broken baseline.
 
@@ -74,6 +74,12 @@ MY REQUEST:
 ```
 
 ---
+
+## Since 1.6.0
+
+Read "1.6.0 invariants" in ARCHITECTURE.md section 4 first. On Linux, or through the Checks
+workflow on a pull request, `tools/app_test.py` drives the real app: run it after any change to
+the chat loop, the preview, Playtest or the styles.
 
 ## Since 1.5.0
 

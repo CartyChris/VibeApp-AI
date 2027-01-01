@@ -10,7 +10,7 @@ A native macOS studio for building iPhone, iPad, Android, web, desktop and **3D*
 ![Rust](https://img.shields.io/badge/core-Rust-orange?logo=rust)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri)
 ![No bundler](https://img.shields.io/badge/frontend-plain%20ES%20modules-yellow?logo=javascript)
-![Tests](https://img.shields.io/badge/tests-681%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-711%20passing-brightgreen)
 ![Windows](https://img.shields.io/badge/Windows-preview%20build-0078D6?logo=windows)
 ![MCP](https://img.shields.io/badge/MCP-client-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
@@ -40,7 +40,9 @@ A native macOS studio for building iPhone, iPad, Android, web, desktop and **3D*
 | **Safe edits** | Apply changes live, review them first, or try them in a sandboxed copy. Undo, redo and rewind work on every turn, and a crash journal means a long reply is never lost. |
 | **Audit** | Checks accessibility, credentials, offline use, performance, localisation, ship-readiness, and phone and tablet readiness, with a one-click fix for each finding. |
 | **Swarms and Arena** | Several models work blind to each other's identity, with gates between stages. Or send one prompt to several models and keep the best result. |
-| **Playtest** | After a build the app uses what was built: taps every control it can reach, presses game keys, and reports errors (and which tap caused them), buttons that do nothing, games that ignore input, blank canvases and targets too small for a thumb. It skips Delete, Reset and Buy, holds back outgoing writes, restores saved data, and feeds Goals and auto-repair. Also per candidate in Arena. |
+| **Starter kits** | Start from something that already works. The **App kit** has tabs, lists, sheets, charts, saving and light and dark; the **Arcade kit** has a title screen, controls, sound, particles, tile maps and best scores. Both are offline and plain JavaScript, and the AI is told how to build with them, so small and local models start from a polished base. |
+| **Playtest** | After a build the app uses what was built: taps every control it can reach, presses game keys, and reports errors (and which tap caused them), buttons that do nothing, games that ignore input, blank canvases and targets too small for a thumb. It skips Delete, Reset and Buy, holds back outgoing writes, restores saved data, and feeds Goals and auto-repair. Also per candidate in Arena. It then loads the app at four sizes (small phone, large phone, on its side, tablet) and reports buttons that run off the edge, sit under the camera or are covered, and text too faint to read. |
+| **Files that fit together** | Every build is checked for a script nobody wrote, an import that does not exist, a module loaded as a plain script, a name declared twice, or a button that cannot reach its function. The model puts it right in the same turn, before you see a blank screen. |
 | **Thumbs and notes** | Mark a build right or wrong and say why. Your notes are passed to later builds of that project. |
 | **Goals** | Turn one request into a checklist of goals a person could check. The app works through them one at a time and decides itself whether each one passed — from the preview's errors and a second model's review, never from the builder's say-so — keeping a safe point after each pass and backing out of dead ends. |
 | **Runs and spend** | Every model and tool call as a tree, with warnings when a run goes in circles, cached and thinking tokens, the real cost per finished build, and a hard budget that stops paid calls before they are sent. |

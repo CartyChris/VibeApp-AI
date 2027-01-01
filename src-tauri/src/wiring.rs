@@ -30,7 +30,7 @@ pub fn check(files: &[(String, String)], read: impl Fn(&str) -> Option<String>) 
         return Vec::new();
     }
     let map: BTreeMap<&str, &str> = files.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
-    let mut cx = Cx { map, read: &read, out: Vec::new(), masked: HashMap::new() };
+    let mut cx = Cx { map, read: &read, out: Vec::new(), masked: HashMap::new(), joined: Default::default() };
     let pages: Vec<&(String, String)> = files.iter().filter(|(p, _)| is_html(p)).collect();
     let has_map = pages.iter().any(|(_, b)| b.contains("importmap"));
     let mut seen = HashSet::new();
@@ -64,6 +64,8 @@ struct Cx<'a, F: Fn(&str) -> Option<String>> {
     out: Vec<Issue>,
     /// path -> (source, source with comments and string contents blanked)
     masked: HashMap<String, Option<(String, String)>>,
+    /// Every plain script in the project as one text, joined at most once.
+    joined: std::cell::OnceCell<String>,
 }
 
 /// One script as the page loads it.
@@ -103,8 +105,12 @@ impl<F: Fn(&str) -> Option<String>> Cx<'_, F> {
         }
         let mut scripts: Vec<Script> = Vec::new();
         for (at, tag) in elements(&tags) {
-            let line = line_of(body, at);
             let name = tag.trim_start_matches('<').split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("").to_lowercase();
+            if name != "script" && name != "link" {
+                continue;
+            }
+            // Counting lines is not free, and most of a page is other tags.
+            let line = line_of(body, at);
             match name.as_str() {
                 "script" => {
                     let kind = attr(tag, "type").unwrap_or_default().to_lowercase();
@@ -226,15 +232,22 @@ impl<F: Fn(&str) -> Option<String>> Cx<'_, F> {
         if !scripts.iter().any(|s| s.module) {
             return;
         }
+        let calls = rx!(r#"\son[a-z]+\s*=\s*(?:"|')\s*(?:return\s+)?([A-Za-z_$][\w$]*)\s*\("#);
+        if !calls.is_match(tags) {
+            return;
+        }
         // Everything a module could have put on window, by any spelling.
-        let everything: String = scripts.iter().map(|s| s.code.as_str()).chain(self.map.iter().filter(|(p, _)| p.ends_with(".js") || p.ends_with(".mjs")).map(|(_, b)| *b)).collect::<Vec<_>>().join("\n");
+        let files = self.joined.get_or_init(|| {
+            self.map.iter().filter(|(p, _)| p.ends_with(".js") || p.ends_with(".mjs")).map(|(_, b)| *b).collect::<Vec<_>>().join("\n")
+        });
+        let everything = scripts.iter().filter(|s| s.path == path).fold(files.clone(), |t, s| t + "\n" + &s.code);
         if rx!(r"Object\.assign\(\s*(window|globalThis|self)|(window|globalThis|self)\s*\[|defineProperty\(\s*(window|globalThis|self)").is_match(&everything) {
             return;
         }
         let declares = |code: &str, name: &str| {
             Regex::new(&format!(r"\b(?:function\s*\*?|const|let|var|class)\s+{}\b", regex::escape(name))).is_ok_and(|r| r.is_match(code))
         };
-        for c in rx!(r#"\son[a-z]+\s*=\s*(?:"|')\s*(?:return\s+)?([A-Za-z_$][\w$]*)\s*\("#).captures_iter(tags) {
+        for c in calls.captures_iter(tags) {
             let name = c.get(1).expect("group");
             let (n, at) = (name.as_str(), name.start());
             let inside = scripts.iter().filter(|s| s.module).any(|s| declares(&s.mask, n))
