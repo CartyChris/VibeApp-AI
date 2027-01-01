@@ -1,24 +1,34 @@
-# Does the window fill on macOS 27? Publishes nothing.
-name: Mac download window test
+# Is the empty window on GitHub's macOS 27 machine the app's doing or the machine's? Publishes nothing.
+name: Mac download window control
 on:
   push:
     branches: ['build/mac-1.6.0']
 permissions: { contents: read, actions: read }
 concurrency: { group: mac, cancel-in-progress: true }
 jobs:
-  window:
-    strategy: { fail-fast: false, matrix: { first: [new, old] } }
-    runs-on: xcode-27
+  control:
+    strategy: { fail-fast: false, matrix: { os: [xcode-27, macos-26] } }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
         with: { name: VibeApp-AI-1.6.0-mac, path: dl, run-id: 53213595395, github-token: '${{ github.token }}' }
       - run: |
-          curl -fsSL -o old.dmg https://github.com/CartyChris/VibeApp-AI/releases/download/v1.5.0/VibeApp-AI-1.5.0.dmg
-          mkdir mo mn; hdiutil attach -quiet -nobrowse -readonly -mountpoint mo old.dmg; hdiutil attach -quiet -nobrowse -readonly -mountpoint mn dl/*.dmg
-          look() { screencapture -x $1.png; sips -Z 700 -s format jpeg -s formatOptions 35 $1.png --out $1.jpg >/dev/null; echo "@@IMG $1"; base64 -i $1.jpg | fold -w 4000; echo "@@END"; echo "@@ $1 $(stat -f %z $1.jpg)"; }
-          try() { rm -rf "/Applications/VibeApp AI.app"; cp -R "$2/VibeApp AI.app" /Applications/; open "/Applications/VibeApp AI.app"
-            sleep 12; look $1-12; sleep 18; look $1-30; sleep 40; look $1-70; ps aux | grep -iE "webkit|vibeapp" | grep -v grep | awk '{print $3,$4,$10,$11,$12,$13}' | head
-            osascript -e 'quit app "VibeApp AI"' || pkill vibeapp-ai; sleep 4; }
-          if [ ${{ matrix.first }} = new ]; then try new mn; try old mo; try again mn; else try old mo; try new mn; fi
-          log show --last 6m --style compact --predicate 'process == "vibeapp-ai" OR process CONTAINS "WebKit"' 2>/dev/null | grep -iE "error|fault|crash|terminated|unable|denied" | cut -c1-260 | sort | uniq -c | sort -rn | head -30
+          look() { screencapture -x $1.png; sips -Z 600 -s format jpeg -s formatOptions 35 $1.png --out $1.jpg >/dev/null; echo "@@IMG $1"; base64 -i $1.jpg | fold -w 4000; echo "@@END"; echo "@@ $1 $(stat -f %z $1.jpg)"; }
+          cat > w.swift <<'S'
+          import Cocoa
+          import WebKit
+          let a = NSApplication.shared; a.setActivationPolicy(.regular)
+          let w = NSWindow(contentRect: NSRect(x: 50, y: 80, width: 800, height: 500), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+          let v = WKWebView(frame: w.contentView!.bounds); w.title = "Control"
+          v.loadHTMLString("<body style='background:#fa0;font:60px sans-serif'><h1>HELLO WEB</h1><button>press</button>", baseURL: nil)
+          w.contentView = v; w.makeKeyAndOrderFront(nil); a.activate(ignoringOtherApps: true)
+          DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
+            v.takeSnapshot(with: nil) { i, e in if let t = i?.tiffRepresentation, let p = NSBitmapImageRep(data: t)?.representation(using: .png, properties: [:]) { try? p.write(to: URL(fileURLWithPath: "snap.png")) }; print("snapshot", e as Any) } }
+          DispatchQueue.main.asyncAfter(deadline: .now() + 22) { exit(0) }
+          a.run()
+          S
+          swiftc -o w w.swift 2>&1 | grep error; ./w & sleep 10; look plainweb; wait; ls -l snap.png
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint mn dl/*.dmg; cp -R "mn/VibeApp AI.app" /Applications/; open "/Applications/VibeApp AI.app"; sleep 20; look vibe
+          osascript -e 'tell application "System Events" to tell (first process whose name contains "ibe") to get {name of every window, value of every static text of (first UI element of scroll area 1 of group 1 of window 1)}' 2>&1 | head -c 600
+          ps aux | grep -i "webkit" | grep -v grep | awk '{print $11}' | xargs -n1 basename
