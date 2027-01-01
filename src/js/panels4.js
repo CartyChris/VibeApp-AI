@@ -347,7 +347,7 @@ function localSettingsCard() {
     num('local_ctx', 'Context window (tokens)', '0 picks one from the model and this Mac\'s memory. Ollama otherwise uses a small window and silently drops the start of the prompt — the instructions.', 0, 262144, 1024),
     num('local_temperature', 'Temperature', 'Low keeps code edits exact. 0.2–0.3 suits most local coding models.', 0, 1.5, 0.05),
     num('local_keep_minutes', 'Keep loaded (minutes)', 'How long the model stays in memory after a reply. 0 frees it at once; reloading costs time on the next message.', 0, 1440, 1),
-    flag('local_handoff', 'Let a cloud model finish when a local one fails', 'Off keeps everything on this Mac. On sends the conversation to the next model in the chain, which may be paid.'),
+    flag('local_handoff', 'Let a cloud model finish when a local one fails', 'Off keeps everything on this Mac. On sends the conversation to the next model in the chain: a free one, or a paid one if you allow it under If it runs out.'),
     flag('local_allow_large', 'Allow models that may not fit in memory', 'Off refuses a model estimated to need more than three quarters of this Mac\'s memory.'));
 }
 

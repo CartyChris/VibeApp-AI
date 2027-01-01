@@ -12,7 +12,7 @@ no framework. ~7 MB binary.
 ## 0. Ground rules
 
 1. **Run the tests before and after every change.** `cd src-tauri && cargo test --lib`
-   — 715 tests, all passing. If a test fails after your change, you broke
+   — 716 tests, all passing. If a test fails after your change, you broke
    something, or the test encodes a rule you did not know about. Read the test
    name; they are written as sentences describing the rule.
 2. **Never delete or weaken a test to make it pass.** Several tests exist
@@ -519,6 +519,9 @@ Violating these is a bug even if tests pass.
   lines; that text is for the model's next attempt and never decides where an edit goes.
 - `should_handoff` is asked after the retries are spent: 5xx, 529, a stall and a retired model all
   move to the next model. A dropped connection does not, since the next one would drop too.
+- **No paid model takes over unasked.** `chat_send` lets in free models (`catalog::costs_nothing`), local
+  ones and the one the user picked. The rest come back as `offer`, shown as a button with the price,
+  unless `handoff` is "paid" ("Any model"). An older saved "auto" therefore now means free models only.
 - Restore points taken in the same millisecond get their own folders (`snapshot`). They used to
   merge, and Undo brought back the wrong version.
 - `vibe-kit/` is generated as far as `is_generated` is concerned: not sent, not audited, never edited.
@@ -702,7 +705,7 @@ Streaming uses two events: `chat:delta` (kinds: `text`, `reasoning`, `image`,
 ## 7. Verification workflow
 
 ```bash
-python3 tools/check.py                    # frontend + 715 Rust tests + invariants
+python3 tools/check.py                    # frontend + 716 Rust tests + invariants
 npx tauri build --bundles app             # must compile clean
 ./tools/package_dmg.sh                    # signs + packages to ~/Downloads
 ```
@@ -798,7 +801,7 @@ app installed to `/Applications`, DMG in `~/Downloads`, source and release on Gi
 - **Starter kits**: `starters.rs`, offered in New project and the palette.
 - **Wiring check**: `wiring.rs`, in every turn, the Error Doctor, Audit and Arena.
 - **Playtest at four sizes**: `fit()` in `probe.js`, `checkFit` in `playtest.js`. Canvas games are skipped.
-- **Recovery**: files land as they finish, overloaded models hand over, missed edits are explained,
+- **Recovery**: files land as they finish, overloaded models hand over (free ones by themselves, paid ones after asking), missed edits are explained,
   other servers on this Mac count as local for handoff.
 - **Exports**: apps built with modules, the 3D starter included, start on an iPhone.
 - **Readability**: muted, green and amber text across all 29 presets; labels no smaller than 10.5px.

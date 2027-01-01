@@ -10,7 +10,7 @@ A native macOS studio for building iPhone, iPad, Android, web, desktop and **3D*
 ![Rust](https://img.shields.io/badge/core-Rust-orange?logo=rust)
 ![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri)
 ![No bundler](https://img.shields.io/badge/frontend-plain%20ES%20modules-yellow?logo=javascript)
-![Tests](https://img.shields.io/badge/tests-715%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-716%20passing-brightgreen)
 ![Windows](https://img.shields.io/badge/Windows-preview%20build-0078D6?logo=windows)
 ![MCP](https://img.shields.io/badge/MCP-client-8A2BE2)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)

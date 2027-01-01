@@ -333,12 +333,24 @@ function renderMessage(m) {
   if (m.error) b.append(el('div', { class: 'msg-err', text: m.error }));
 
   // A cut-off reply can be finished by a different model, from where it stopped.
-  if (!m.streaming && (m.incomplete || m.error) && (m.fullText || m.content)) {
+  // A paid one is never used unasked, so it is offered here by name and price.
+  const paid = !m.streaming && m.offer && model(m.offer);
+  if (paid) {
+    const price = isVariable(paid) ? 'its price varies' : isFree(paid) ? 'its price is not known here' : `${priceLabel(paid)} per million tokens in / out`;
     b.append(el('div', { class: 'resume-bar' },
-      el('span', { class: 'grow', text: 'This reply is unfinished.' }),
-      el('button', { class: 'btn sm', text: 'Continue', title: 'Resume with the same model',
+      el('span', { class: 'whole', text: `${paid.name || paid.id} can finish this. It may cost money: ${price}.` }),
+      el('button', { class: 'btn sm', text: 'Try again', title: 'Ask the same model again', onclick: () => resumeWith(S.settings.chat_model) }),
+      el('button', { class: 'btn sm', text: 'Another model…', onclick: () => openHandoffSheet() }),
+      el('button', { class: 'btn sm', text: 'Always allow', title: 'From now on, paid models take over without asking. Change it under If it runs out in the model picker.',
+        onclick: async () => { await saveSettings({ handoff: 'paid' }); paintHandoff(); resumeWith(m.offer); } }),
+      el('button', { class: 'btn sm primary', text: 'Use it once', onclick: () => resumeWith(m.offer) })));
+  } else if (!m.streaming && (m.incomplete || m.error)) {
+    const begun = m.fullText || m.content;
+    b.append(el('div', { class: 'resume-bar' },
+      el('span', { class: 'grow', text: begun ? 'This reply is unfinished.' : 'Nothing was written.' }),
+      el('button', { class: 'btn sm', text: begun ? 'Continue' : 'Try again', title: begun ? 'Resume with the same model' : 'Ask the same model again',
         onclick: () => resumeWith(S.settings.chat_model) }),
-      el('button', { class: 'btn sm primary', text: 'Continue with another model…',
+      el('button', { class: 'btn sm primary', text: begun ? 'Continue with another model…' : 'Try another model…',
         onclick: () => openHandoffSheet() })));
   }
 
@@ -444,13 +456,16 @@ async function resumeWith(modelId) {
   if (S.streaming) return err('Still working on the last one.');
 
   const partial = m.fullText || m.content || '';
-  if (!partial.trim()) return err('There is nothing to continue from.');
+  // A model that failed before writing a word leaves the request to start over.
+  const fresh = !partial.trim();
+  if (fresh && !m.error) return err('There is nothing to continue from.');
 
   const mc = model(modelId) || currentModel();
   m.streaming = true;
   m.error = '';
   m.incomplete = false;
-  m.status = `Picking up where ${(model(m.model) || {}).name || m.model} stopped…`;
+  m.offer = '';
+  m.status = fresh ? `Asking ${mc?.name || modelId}…` : `Picking up where ${(model(m.model) || {}).name || m.model} stopped…`;
   if (!m.handoffs) m.handoffs = [];
   m.handoffs.push(modelId);
   renderMessages();
@@ -458,7 +473,7 @@ async function resumeWith(modelId) {
 
   const req = await baseRequest(modelId);
   // Everything written so far — the model resumes rather than restarts.
-  req.resumeFrom = partial;
+  if (!fresh) req.resumeFrom = partial;
   const streamId = await guard(() => call('chat_send', { req }), 'Starting the model');
 
   if (!streamId) { m.streaming = false; m.status = ''; setSending(false); renderMessages(); return; }
@@ -542,11 +557,13 @@ async function turnExtras() {
 /** Models that should finish the reply if this one can't. */
 async function autoHandoff(modelId, needsVision) {
   if (S.settings.handoff === 'off') return [];
-  const chain = await guard(() => call('handoff_chain', {
-    current: modelId, freeOnly: !!S.freeMode, needsVision: !!needsVision,
-    prefer: S.settings.handoff_model || '',
-  }));
-  return (chain || []).map(m => m.id);
+  const ask = (freeOnly, prefer) => guard(() => call('handoff_chain', { current: modelId, freeOnly, needsVision: !!needsVision, prefer }));
+  const any = await ask(!!S.freeMode, S.settings.handoff_model || '') || [];
+  if (S.freeMode || S.settings.handoff === 'paid') return any.map(m => m.id);
+  // Free models first, since only they step in unasked. The rest go along so
+  // that the best of them can be offered; the core holds them back.
+  const free = await ask(true, S.settings.handoff_model || '') || [];
+  return [...new Set([...free, ...any].map(m => m.id))];
 }
 
 async function send(origin = 'user') {
@@ -1027,7 +1044,7 @@ async function openHandoffSheet() {
 
   const from = (model(m.model) || {}).name || m.model;
   const written = (m.fullText || m.content || '').length;
-  note.textContent =
+  note.textContent = !written ? `${from} did not write anything. The model you pick starts on your request.` :
     `${from} stopped after about ${tokens(Math.round(written / 4))} tokens. ` +
     `The model you pick continues from that exact point — nothing is regenerated.`;
 
@@ -1064,28 +1081,30 @@ async function openHandoffSheet() {
   }
 }
 
-/** "If it runs out" — auto-handoff on or off. */
+/** "If it runs out" — who may finish a reply without asking. */
 function paintHandoff() {
   const seg = $('#handoffSeg');
   const hint = $('#handoffHint');
   if (!seg) return;
-  const mode = S.settings.handoff === 'off' ? 'off' : 'auto';
+  const mode = ['off', 'paid'].includes(S.settings.handoff) ? S.settings.handoff : 'auto';
   clear(seg);
-  for (const [v, l] of [['auto', 'Hand off'], ['off', 'Stop']]) {
+  for (const [v, l] of [['auto', 'Free models'], ['paid', 'Any model'], ['off', 'Stop']]) {
     seg.append(el('button', {
       class: mode === v ? 'on' : '', text: l,
       onclick: async () => { await saveSettings({ handoff: v }); paintHandoff(); },
     }));
   }
-  hint.textContent = mode === 'auto'
-    ? 'another model finishes the reply automatically'
-    : 'the reply stops and you choose what happens';
+  hint.textContent = {
+    auto: 'a free or local model finishes the reply; you are asked before a paid one',
+    paid: 'another model finishes the reply automatically, and it may cost money',
+    off: 'the reply stops and you choose what happens',
+  }[mode];
 
   // A specific model to hand off to. Only meaningful when handoff is on, so
   // the picker only exists then.
   const row = $('#handoffPick');
-  row.hidden = mode !== 'auto';
-  if (mode === 'auto') fillModelSelect($('#handoffModel'), S.settings.handoff_model,
+  row.hidden = mode === 'off';
+  if (mode !== 'off') fillModelSelect($('#handoffModel'), S.settings.handoff_model,
     'Work it out automatically', async v => { await saveSettings({ handoff_model: v }); });
 }
 
@@ -1440,6 +1459,7 @@ async function wireStream() {
       m.status = '';
       m.continuations = p.continuations || 0;
       m.incomplete = !!p.incomplete;
+      m.offer = p.offer || '';
       // Kept so another model can resume from the exact cut point.
       m.fullText = p.full_text || m.content;
       if (p.models_used && p.models_used.length > 1) m.handoffs = p.models_used.slice(1);

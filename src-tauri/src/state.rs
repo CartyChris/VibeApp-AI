@@ -122,7 +122,8 @@ pub struct Settings {
     pub max_tokens: u32,
     /// "auto" (model maximum) | "none" (no ceiling) | "custom"
     pub max_mode: String,
-    /// "auto" = another model finishes a cut-off reply | "off" = stop and ask
+    /// "auto" = a free or local model, or the one picked below, finishes a
+    /// reply | "paid" = any model may | "off" = stop and ask
     pub handoff: String,
     /// A specific model to hand off to first. Empty means "work it out" — the
     /// automatic chain, ranked by vendor diversity and remaining room.

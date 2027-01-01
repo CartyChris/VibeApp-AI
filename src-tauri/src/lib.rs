@@ -464,6 +464,9 @@ struct DoneEvent {
     incomplete: bool,
     /// Every model that contributed text to this single reply, in order.
     models_used: Vec<String>,
+    /// A paid model that could have finished this, and was not used because
+    /// nobody had said it may. Empty when there is none.
+    offer: String,
     /// The full accumulated text, so a later model can resume from it exactly.
     full_text: String,
     /// The plan a reasoning model produced before the build, when the
@@ -1060,6 +1063,7 @@ async fn chat_send(
                     finish_reason: "cli".into(),
                     incomplete: false,
                     models_used: vec![format!("cli/{bridge}")],
+                    offer: String::new(),
                     full_text: String::new(),
                     plan: String::new(),
                     plan_cost: 0.0,
@@ -1077,9 +1081,9 @@ async fn chat_send(
     // A spend ceiling the user set is enforced before the request goes out, not
     // after the money is gone. Zero means no ceiling, which is the default.
     over_budget(&req.model, &req.route)?;
-    let (verify_output, saved_mode, local_handoff) = match s.settings.lock() {
-        Ok(g) => (g.verify_output, g.apply_mode.clone(), g.local_handoff),
-        Err(_) => (true, "live".to_string(), false),
+    let (verify_output, saved_mode, local_handoff, handoff_mode, handoff_model) = match s.settings.lock() {
+        Ok(g) => (g.verify_output, g.apply_mode.clone(), g.local_handoff, g.handoff.clone(), g.handoff_model.clone()),
+        Err(_) => (true, "live".to_string(), false, "auto".to_string(), String::new()),
     };
     // The request may override the saved default for a single turn, but work
     // always lands where the user can see it. See `effective_mode`.
@@ -1172,6 +1176,19 @@ async fn chat_send(
             m.starts_with("local/") || providers::is_local(&catalog::route_for(m, catalog::lookup_cached(m).as_ref()))
         });
     }
+    // Moving to a model that costs money is the user's decision, made once in
+    // "If it runs out" or by picking the model. Without it those models are
+    // offered, never used. Leaving this Mac is a separate question, settled above.
+    let paid_ok = handoff_mode == "paid";
+    let (handoff_chain, mut withheld): (Vec<String>, Vec<String>) = handoff_chain.into_iter().partition(|m| {
+        let card = catalog::lookup_cached(m);
+        catalog::costs_nothing(m, card.as_ref())
+            || ((paid_ok || *m == handoff_model) && over_budget(m, &catalog::route_for(m, card.as_ref())).is_ok())
+    });
+    if paid_ok {
+        // Only a spending limit can have held these back, and a button would not lift it.
+        withheld.clear();
+    }
     let resume_from = req.resume_from.clone();
     // Room for tool results in one round: a quarter of what the model's window
     // allows for context, shared by that round's calls.
@@ -1200,6 +1217,8 @@ async fn chat_send(
 
         let mut models_used: Vec<String> = vec![model_id.clone()];
         let mut chain = handoff_chain.into_iter();
+        let mut withheld = withheld.into_iter();
+        let mut offer = String::new();
         let mut opts = opts;
         let mut key = key;
         // The plan produced by phase 0, and what it cost, reported separately
@@ -1402,6 +1421,7 @@ async fn chat_send(
                             models_used.push(next);
                             continue;
                         }
+                        offer = next_usable(&mut withheld).map(|(m, _)| m).unwrap_or_default();
                         fatal = Some(format!("{} {why}. Reword it, or try another model.", opts.model));
                         break;
                     }
@@ -1425,6 +1445,7 @@ async fn chat_send(
                             continuations = 0;
                             continue;
                         }
+                        offer = next_usable(&mut withheld).map(|(m, _)| m).unwrap_or_default();
                         fatal = Some(format!(
                             "The reply is still unfinished after {continuations} continuations \
                              and no handoff model was available. Pick a model with a larger \
@@ -1620,6 +1641,7 @@ async fn chat_send(
                             continuations = 0;
                             continue;
                         }
+                        offer = next_usable(&mut withheld).map(|(m, _)| m).unwrap_or_default();
                     }
                     fatal = Some(e.to_string());
                     break;
@@ -1696,6 +1718,7 @@ async fn chat_send(
                 finish_reason: finish,
                 incomplete,
                 models_used,
+                offer,
                 full_text: full,
                 plan: plan_out,
                 plan_cost,

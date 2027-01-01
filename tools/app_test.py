@@ -9,8 +9,10 @@ temporary one. Each check is a promise the app makes to its user.
 """
 import argparse
 import base64
+import ctypes
 import json
 import os
+import platform
 import shutil
 import signal
 import socket
@@ -65,6 +67,7 @@ def reply(model, asks, last):
 
 class Model(BaseHTTPRequestHandler):
     seen = []
+    down = True
 
     def log_message(self, *args):
         pass
@@ -85,7 +88,7 @@ class Model(BaseHTTPRequestHandler):
         Model.seen.append(req)
         text = [m["content"] if isinstance(m["content"], str) else " ".join(p.get("text", "") for p in m["content"])
                 for m in req["messages"] if m["role"] == "user"]
-        if req["model"] == "busy" and "OVERLOADED" in " ".join(text):
+        if req["model"] == "busy" and Model.down and "OVERLOADED" in " ".join(text):
             return self.answer(529, {"error": {"message": "Overloaded", "type": "overloaded_error"}})
         out = reply(req["model"], " ".join(text), text[-1])
         self.send_response(200)
@@ -113,6 +116,14 @@ def driver(method, path, body=None):
         raise RuntimeError(e.read().decode()[:800]) from None
 
 
+def own_keyring():
+    """Give the app one kernel keyring, as a login does. Without it every thread
+    makes its own, and a key saved by one cannot be read by another."""
+    number = {"x86_64": 250, "aarch64": 219}.get(platform.machine())
+    if number:
+        ctypes.CDLL(None).syscall(number, 1, None)  # keyctl(KEYCTL_JOIN_SESSION_KEYRING)
+
+
 class App:
     def __init__(self, binary, home, shots):
         self.shots = shots
@@ -124,7 +135,7 @@ class App:
         quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "start_new_session": True}
         self.procs = [subprocess.Popen(["Xvfb", DISPLAY, "-screen", "0", "1600x1040x24"], **quiet)]
         time.sleep(1)
-        self.procs.append(subprocess.Popen(["dbus-run-session", "--", "WebKitWebDriver", f"--port={DRIVER}"], env=env, **quiet))
+        self.procs.append(subprocess.Popen(["dbus-run-session", "--", "WebKitWebDriver", f"--port={DRIVER}"], env=env, preexec_fn=own_keyring, **quiet))
         time.sleep(1.5)
         caps = {"webkitgtk:browserOptions": {"binary": str(binary), "args": []}}
         self.session = "/session/" + driver("POST", "/session", {"capabilities": {"alwaysMatch": caps}})["sessionId"]
@@ -204,6 +215,11 @@ button{min-width:80px;min-height:48px}</style></head><body>
 </body></html>"""
 
 
+LISTEN = """window.T = []; const on = window.__TAURI__.event.listen;
+  on('chat:delta', e => { if (e.payload.kind === 'applied') T.push([e.payload.text, performance.now()]); });
+  on('chat:done', e => { T.push(['done', performance.now()]); window.D = e.payload; });"""
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--binary", default=ROOT / "src-tauri/target/debug/vibeapp-ai")
@@ -215,6 +231,14 @@ def main():
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    # A provider that charges, as far as the app can tell: anything on https is
+    # somewhere else. It hangs up on everyone, and counts who called.
+    paid_server, calls = socket.create_server(("127.0.0.1", 0)), []
+
+    def hang_up():
+        while True:
+            calls.append(paid_server.accept()[0].close())
+    threading.Thread(target=hang_up, daemon=True).start()
     home = tempfile.mkdtemp(prefix="vibe-home-")
     failed = []
 
@@ -229,17 +253,22 @@ def main():
         check("the test has a home folder of its own", app.call("projects_list") == [], "another copy of the driver is running")
         app.call("endpoint_save", key="", endpoint={"id": "mock", "name": "Mock", "note": "", "uncensored": False, "keys_url": "",
                                                      "base_url": f"http://127.0.0.1:{server.server_port}/v1"})
-        for m in ("busy", "steady"):
+        app.call("endpoint_save", key="not-a-key", endpoint={"id": "paid", "name": "Paid", "note": "", "uncensored": False, "keys_url": "",
+                                                              "base_url": f"https://127.0.0.1:{paid_server.getsockname()[1]}/v1"})
+
+        def add_model(m, route="custom:mock", price=0, vendor="Mock", room=128000):
             app.call("custom_model_add", card={
-                "id": m, "name": m, "vendor": "Mock", "description": "", "context": 128000, "max_out": 32000, "price_in": 0,
-                "price_out": 0, "in_mod": ["text"], "out_mod": ["text"], "route": "custom:mock", "tier": "Free", "badge": "",
+                "id": m, "name": m, "vendor": vendor, "description": "", "context": room, "max_out": 32000, "price_in": price,
+                "price_out": price, "in_mod": ["text"], "out_mod": ["text"], "route": route, "tier": "Free", "badge": "",
                 "tools": True, "reasoning": False, "released": ""})
+
+        for m in ("busy", "steady"):
+            add_model(m)
+        add_model("pricey", "custom:paid", 3, "Else", 9000000)  # room enough to be the first choice
         settings = app.call("get_settings")
         settings.update(chat_model="steady", setup_seen=True, onboarded=True)
         app.call("set_settings", next=settings)
-        app.js("""window.T = []; const on = window.__TAURI__.event.listen;
-          on('chat:delta', e => { if (e.payload.kind === 'applied') T.push([e.payload.text, performance.now()]); });
-          on('chat:done', e => { T.push(['done', performance.now()]); window.D = e.payload; });""")
+        app.js(LISTEN)
 
         def build(ask, files=(), model="steady", handoff=(), **create):
             p = app.call("project_create", **{"name": "T", "kind": "web", "emoji": "", **create})
@@ -271,6 +300,63 @@ def main():
 
         pid, r = build("OVERLOADED", model="busy", handoff=["steady"])
         check("a model that is overloaded hands over to the next", r["d"]["ok"] and r["d"]["models_used"] == ["busy", "steady"], r["d"]["error"])
+
+        pid, r = build("OVERLOADED", model="busy", handoff=["pricey"])
+        check("a model on this machine is not followed by one elsewhere", not r["d"]["ok"] and not r["d"]["offer"] and not calls, str(r["d"]))
+        # That is a switch of its own. With it on, the cost is still asked about.
+        online = {**settings, "local_handoff": True}
+        app.call("set_settings", next=online)
+        pid, r = build("OVERLOADED", model="busy", handoff=["pricey"])
+        check("a paid model is offered, not used", not r["d"]["ok"] and r["d"]["offer"] == "pricey" and not calls, str(r["d"]))
+        pid, r = build("OVERLOADED", model="busy", handoff=["pricey", "steady"])
+        check("a free one behind it still steps in", r["d"]["models_used"] == ["busy", "steady"] and not r["d"]["offer"] and not calls)
+        for how, change in (("any model is allowed", {"handoff": "paid"}), ("it is the model the user picked", {"handoff_model": "pricey"})):
+            app.call("set_settings", next={**online, **change})
+            before = len(calls)
+            pid, r = build("OVERLOADED", model="busy", handoff=["pricey"])
+            check(f"a paid model takes over when {how}", r["d"]["models_used"] == ["busy", "pricey"] and len(calls) > before, r["d"]["error"])
+
+        # The same through the chat box, with nothing free left to step in.
+        app.call("set_settings", next={**online, "chat_model": "busy"})
+        app.call("custom_model_remove", id="steady")
+        app.js("location.reload()")
+        time.sleep(3)
+        app.open(pid)
+        before = len(calls)
+        app.js("""const box = document.querySelector('#prompt'); box.value = 'OVERLOADED'; box.dispatchEvent(new Event('input'));
+                  document.querySelector('#sendBtn').click()""")
+
+        def bar(press=""):
+            """Press a button under the last reply, then wait for what it says next."""
+            if press:
+                app.js("[...document.querySelectorAll('.resume-bar button')].find(b => b.textContent === args[0]).click()", press)
+                time.sleep(0.5)
+            for _ in range(300):
+                if not app.js("return !!(await import('./js/store.js')).S.streaming"):
+                    break
+                time.sleep(0.1)
+            return app.js("return [...document.querySelectorAll('.resume-bar')].pop()?.innerText || ''")
+
+        time.sleep(0.5)
+        said = bar()
+        app.shot("paid-offer")
+        check("the chat names the paid model and its price, and waits", "pricey can finish this" in said and "$3 / $3" in said
+              and len(calls) == before, said)
+        said = bar("Use it once")
+        check("one press uses it, and allows nothing for next time", len(calls) > before and app.call("get_settings")["handoff"] == "auto")
+        Model.down = False
+        before = len(calls)
+        left = bar("Try again")
+        check("a request that failed before a word was written can be tried again", "Nothing was written" in said and not left
+              and "by busy" in app.call("file_read", id=pid, path="index.html") and len(calls) == before, f"{said} / {left}")
+        Model.down = True
+        add_model("steady")
+        app.call("custom_model_remove", id="pricey")
+        app.call("endpoint_remove", id="paid")
+        app.call("set_settings", next=settings)
+        app.js("location.reload()")
+        time.sleep(3)
+        app.js(LISTEN)
 
         for n in range(3):
             app.call("history_checkpoint", id=pid, label=f"v{n}")
