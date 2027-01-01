@@ -176,10 +176,16 @@ fn unbalanced(src: &str, allow_regex: bool) -> Option<(usize, String)> {
     })
 }
 
+/// `None` when every bracket in this script closes.
+pub fn balanced(src: &str) -> Option<(usize, String)> {
+    unbalanced(src, true)
+}
+
 /// Extract the bodies of every `<script>` block that is real JavaScript.
 fn script_bodies(html: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    let lower = html.to_lowercase();
+    // ASCII only: full lowercasing can change how many bytes a letter takes, and these offsets cut the original.
+    let lower = html.to_ascii_lowercase();
     let mut i = 0usize;
     while let Some(rel) = lower[i..].find("<script") {
         let open = i + rel;
@@ -525,5 +531,11 @@ function go(n) { return n.map(x => ({ v: x })); }
         // A lone `'` used as punctuation must not start a string that eats
         // the closing brace on the next line.
         assert_eq!(check_file("a.js", "// don't panic\nfunction a() {}\n"), vec![]);
+    }
+
+    #[test]
+    fn letters_that_grow_when_lowercased_do_not_move_the_script_bodies() {
+        let page = format!("<title>{}</title><script>let a = 1;</script>", "\u{130}".repeat(40));
+        assert_eq!(script_bodies(&page), vec![(1, "let a = 1;".to_string())]);
     }
 }

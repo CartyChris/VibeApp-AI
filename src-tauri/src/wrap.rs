@@ -172,6 +172,11 @@ struct WebContainer: UIViewRepresentable {
             WKUserScript(source: haptics, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         cfg.userContentController.add(context.coordinator, name: "haptic")
 
+        let www = Bundle.main.url(forResource: "www", withExtension: nil)
+        if NEEDS_ORIGIN, let www {
+            cfg.setURLSchemeHandler(BundledFiles(root: www), forURLScheme: "app")
+        }
+
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.scrollView.bounces = false
         web.scrollView.contentInsetAdjustmentBehavior = .never
@@ -182,7 +187,10 @@ struct WebContainer: UIViewRepresentable {
         if #available(iOS 16.4, *) { web.isInspectable = true }
         #endif
 
-        if let root = Bundle.main.url(forResource: "www", withExtension: nil) {
+        if NEEDS_ORIGIN {
+            let path = ENTRY_POINT.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ENTRY_POINT
+            if let url = URL(string: "app://localhost/" + path) { web.load(URLRequest(url: url)) }
+        } else if let root = www {
             let entry = root.appendingPathComponent(ENTRY_POINT)
             web.loadFileURL(entry, allowingReadAccessTo: root)
         }
@@ -212,7 +220,76 @@ struct WebContainer: UIViewRepresentable {
         }
     }
 }
+
+/// Serves the bundled files at app://localhost. WebKit refuses to run
+/// JavaScript modules, or fetch anything, from a file:// page, so an app that
+/// uses them needs a real address of its own. Nothing here touches the network.
+final class BundledFiles: NSObject, WKURLSchemeHandler {
+    private let root: URL
+    init(root: URL) { self.root = root.standardizedFileURL }
+
+    private static let types = [
+        "html": "text/html; charset=utf-8", "js": "text/javascript; charset=utf-8", "mjs": "text/javascript; charset=utf-8",
+        "css": "text/css; charset=utf-8", "json": "application/json", "webmanifest": "application/manifest+json",
+        "wasm": "application/wasm", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+        "gif": "image/gif", "webp": "image/webp", "avif": "image/avif", "ico": "image/x-icon", "mp3": "audio/mpeg",
+        "wav": "audio/wav", "m4a": "audio/mp4", "ogg": "audio/ogg", "mp4": "video/mp4", "webm": "video/webm",
+        "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf", "otf": "font/otf", "txt": "text/plain; charset=utf-8",
+        "glb": "model/gltf-binary", "gltf": "model/gltf+json",
+    ]
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url else { return task.didFailWithError(URLError(.badURL)) }
+        let name = url.path.isEmpty || url.path == "/" ? ENTRY_POINT : String(url.path.dropFirst())
+        let file = root.appendingPathComponent(name).standardizedFileURL
+        guard file.path.hasPrefix(root.path + "/"), let data = try? Data(contentsOf: file, options: .mappedIfSafe) else {
+            return answer(task, url, 404, ["Content-Type": "text/plain"], Data("Not found".utf8))
+        }
+        var headers = ["Content-Type": Self.types[file.pathExtension.lowercased()] ?? "application/octet-stream",
+                       "Accept-Ranges": "bytes", "Cache-Control": "no-cache"]
+        // Audio and video ask for the file in pieces.
+        if let range = task.request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes="), !data.isEmpty {
+            let ends = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
+            let from = ends.first.flatMap { $0 } ?? 0
+            let to = min(ends.count > 1 ? (ends[1] ?? data.count - 1) : data.count - 1, data.count - 1)
+            if from <= to {
+                headers["Content-Range"] = "bytes \(from)-\(to)/\(data.count)"
+                return answer(task, url, 206, headers, data.subdata(in: from..<(to + 1)))
+            }
+        }
+        answer(task, url, 200, headers, data)
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
+
+    private func answer(_ task: WKURLSchemeTask, _ url: URL, _ status: Int, _ headers: [String: String], _ body: Data) {
+        var h = headers
+        h["Content-Length"] = String(body.count)
+        guard let r = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: h) else {
+            return task.didFailWithError(URLError(.badServerResponse))
+        }
+        task.didReceive(r)
+        task.didReceive(body)
+        task.didFinish()
+    }
+}
 "##;
+
+/// Does this app use something a file:// page is not allowed to?
+///
+/// Only then is it served from its own address. Everything else keeps loading
+/// as it always has, because the address is also where WebKit files an app's
+/// saved data: moving an app that works would lose what its users stored.
+/// One that needs this never started before, so it has nothing to lose.
+fn needs_origin(www: &Path) -> bool {
+    walkdir::WalkDir::new(www).into_iter().flatten().filter(|e| e.file_type().is_file()).any(|e| {
+        let ext = e.path().extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+        ext == "wasm" || (matches!(ext.as_str(), "html" | "htm") && fs::read_to_string(e.path()).is_ok_and(|s| {
+            let tight: String = s.to_lowercase().chars().filter(|c| !c.is_whitespace() && *c != '"' && *c != '\'').collect();
+            tight.contains("type=module") || tight.contains("type=importmap")
+        }))
+    })
+}
 
 fn info_plist(display_name: &str) -> String {
     format!(
@@ -510,8 +587,9 @@ pub fn export_ios(pid: &str, dst: &Path) -> Result<ExportResult> {
     // Pin the web entry point into the Swift source.
     let entry = if p.entry.is_empty() { "index.html".into() } else { p.entry.clone() };
     let swift = format!(
-        "// Generated by VibeApp AI\nprivate let ENTRY_POINT = \"{}\"\n\n{}",
+        "// Generated by VibeApp AI\nprivate let ENTRY_POINT = \"{}\"\nprivate let NEEDS_ORIGIN = {}\n\n{}",
         entry.replace('"', "\\\""),
+        needs_origin(&src.join("www")),
         APP_SWIFT
     );
     fs::write(src.join("App.swift"), swift)?;
@@ -994,6 +1072,48 @@ mod tests {
 
     /// Escape hatch used by the build harness: exports a realistic project to a
     /// fixed path so `xcodebuild` can prove the generated project compiles.
+    #[test]
+    fn only_an_app_that_uses_modules_moves_off_the_file_address() {
+        let case = |html: &str, extra: Option<&str>| {
+            let d = std::env::temp_dir().join(format!("vibe-origin-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(d.join("sub")).unwrap();
+            fs::write(d.join("index.html"), html).unwrap();
+            if let Some(f) = extra {
+                fs::write(d.join("sub").join(f), "x").unwrap();
+            }
+            let r = needs_origin(&d);
+            let _ = fs::remove_dir_all(d);
+            r
+        };
+        assert!(case("<script type=\"module\" src=\"game.js\"></script>", None));
+        assert!(case("<script type = 'importmap'>{}</script>", None));
+        assert!(case("<p>", Some("core.wasm")));
+        // Saved data of an app that already works stays where it is.
+        assert!(!case("<script src=\"app.js\"></script><script type=\"text/javascript\">1</script>", Some("a.js")));
+    }
+
+    /// The starters as Xcode projects, for a Mac to build and run.
+    ///   VIBE_EXPORT_DIR=/tmp/x cargo test --lib emit_ios_starters -- --ignored
+    #[test]
+    #[ignore = "writes Xcode projects to VIBE_EXPORT_DIR"]
+    fn emit_ios_starters() {
+        use crate::project;
+        let out = PathBuf::from(std::env::var("VIBE_EXPORT_DIR").expect("VIBE_EXPORT_DIR"));
+        for (name, kind) in [("Sky Islands", "game3d"), ("Lantern Run", "arcade"), ("Steady", "app")] {
+            let id = format!("ios-{kind}");
+            let _ = fs::remove_dir_all(project::dir(&id));
+            let root = project::files_dir(&id);
+            fs::create_dir_all(&root).unwrap();
+            if kind == "game3d" {
+                crate::engines::scaffold(kind, name, &root, &[]).unwrap();
+            } else {
+                crate::starters::add(kind, name, &root, true).unwrap();
+            }
+            project::save(&project::Project { id: id.clone(), name: name.into(), entry: "index.html".into(), ..Default::default() }).unwrap();
+            println!("{}", export_ios(&id, &out).unwrap().path);
+        }
+    }
+
     /// Ignored by default because it needs Xcode and takes ~40s.
     #[test]
     #[ignore]

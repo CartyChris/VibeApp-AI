@@ -1224,6 +1224,15 @@ pub fn route_for(model: &str, card: Option<&ModelCard>) -> String {
     }
 }
 
+/// Whether a model can take over a turn without anyone being asked: only one
+/// that is known to cost nothing. A model the user added carries no price, and a
+/// provider other than OpenRouter bills in ways its card may not show, so a zero
+/// there is not a promise.
+pub fn costs_nothing(model: &str, card: Option<&ModelCard>) -> bool {
+    crate::providers::is_local(&route_for(model, card))
+        || card.is_some_and(|c| c.is_free() && c.badge != "custom" && matches!(c.route.trim(), "" | "openrouter"))
+}
+
 /// Put the user's chosen model at the front of a handoff chain.
 ///
 /// The automatic chain still follows it. An explicit pick is a preference, not
@@ -1251,6 +1260,20 @@ mod lead_tests {
         assert_eq!(route_for("g", Some(&g)), "google");
         assert_eq!(route_for("unknown/model", None), "openrouter");
         assert_eq!(route_for("local/ollama/qwen3:8b", None), "local:ollama");
+    }
+
+    #[test]
+    fn only_a_model_known_to_be_free_steps_in_unasked() {
+        let card = |route: &str, badge: &str, price: f64| ModelCard {
+            id: "m".into(), route: route.into(), badge: badge.into(), price_in: price, price_out: price, ..Default::default()
+        };
+        assert!(costs_nothing("m", Some(&card("openrouter", "free", 0.0))));
+        assert!(costs_nothing("local/ollama/qwen3:8b", None));
+        assert!(!costs_nothing("m", Some(&card("openrouter", "", 3.0))));
+        assert!(!costs_nothing("m", Some(&card("openrouter", "", -1.0))), "a router with a varying price");
+        assert!(!costs_nothing("m", Some(&card("openrouter", "custom", 0.0))), "no price was ever entered");
+        assert!(!costs_nothing("m", Some(&card("google", "", 0.0))));
+        assert!(!costs_nothing("unknown/model", None));
     }
 
     #[test]

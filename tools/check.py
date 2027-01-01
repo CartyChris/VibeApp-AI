@@ -163,6 +163,33 @@ def icon_problems():
     return out
 
 
+# Set by script as a hook or a state, or part of code shown to the user.
+UNSTYLED_ON_PURPOSE = {"run-detail", "free-chip", "paywall", "cta", "fine"}
+
+
+def unstyled_classes():
+    """A class with no rule falls back to the browser's defaults, silently."""
+    css = open(os.path.join(ROOT, "src", "app.css"), encoding="utf8").read()
+    known = set(re.findall(r"\.(-?[A-Za-z_][\w-]*)", css)) | UNSTYLED_ON_PURPOSE
+    # `.choice .hint` styles a hint in one place only; `.hint` has to stand alone.
+    alone = set(re.findall(r"(?:^|[,}])\s*(?:[a-z]+)?\.(-?[A-Za-z_][\w-]*)(?=\s*[,{:])", css, re.M))
+    out = {}
+    for path in interface_files():
+        if path.endswith(".css"):
+            continue
+        body = open(path, encoding="utf8").read()
+        found = re.findall(r"class: ?'([^']*)'", body) + re.findall(r'class="([^"$]*)"', body)
+        found += re.findall(r"class: `([^`$]*)", body)
+        found += [x for pair in re.findall(r"class: [^,\n]*?\? '([^']*)' : '([^']*)'", body) for x in pair]
+        for name in " ".join(found).split():
+            if re.fullmatch(r"[A-Za-z][\w-]*[\w]", name) and name not in known:
+                out.setdefault(name, os.path.relpath(path, ROOT))
+    for name in ("hint", "pill", "btn", "card", "field", "input", "label", "tag", "row"):
+        if name not in alone:
+            out[name] = "src/js"
+    return [f"{where}: class '{name}' has no rule in app.css" for name, where in sorted(out.items())]
+
+
 def native_dialog_problems():
     """WKWebView does not implement these: they return at once and show nothing."""
     out = []
@@ -198,7 +225,7 @@ def main():
 
     print("\n── invariants " + "─" * 46)
     problems = (unregistered_commands() + invariant_greps() + emoji_problems()
-                + icon_problems() + native_dialog_problems() + mount_problems())
+                + icon_problems() + unstyled_classes() + native_dialog_problems() + mount_problems())
     if problems:
         ok = False
         for p in problems:

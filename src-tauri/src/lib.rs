@@ -46,7 +46,9 @@ pub mod trace;
 pub mod review;
 pub mod runner;
 pub mod vault;
+mod starters;
 pub mod verify;
+mod wiring;
 pub mod wrap;
 
 use providers::{ChatMessage, ChatOptions, Chunk};
@@ -235,7 +237,7 @@ fn projects_list() -> Vec<project::Project> {
 }
 
 #[tauri::command]
-fn project_create(name: String, kind: String, emoji: String) -> R<project::Project> {
+fn project_create(name: String, kind: String, emoji: String, starter: Option<String>) -> R<project::Project> {
     let mut p = e(project::create(&name, &kind, &emoji))?;
     // A 3D or engine project starts from a working template, not a blank page.
     if engines::is_engine_kind(&kind) {
@@ -249,8 +251,28 @@ fn project_create(name: String, kind: String, emoji: String) -> R<project::Proje
             p.entry = "build/web/index.html".into();
         }
         e(project::save(&p))?;
+    } else if let Some(id) = starter.filter(|s| !s.is_empty()) {
+        e(starters::add(&id, &p.name, &project::files_dir(&p.id), true))?;
+        p.entry = "index.html".into();
+        e(project::save(&p))?;
     }
     Ok(p)
+}
+
+/// The starting points on offer. See `starters`.
+#[tauri::command]
+fn starters_list() -> Vec<starters::Starter> {
+    starters::all()
+}
+
+/// Put a kit's library into a project that already exists. Undoable, and none
+/// of the project's own files change.
+#[tauri::command(async)]
+fn starter_add(id: String, starter: String) -> R<Vec<String>> {
+    refuse_if_unapplied(&id, "adding a kit")?;
+    let p = e(project::load(&id))?;
+    e(staging::checkpoint(&id, "Before adding a kit"))?;
+    e(starters::add(&starter, &p.name, &project::files_dir(&id), false))
 }
 
 #[tauri::command]
@@ -442,6 +464,9 @@ struct DoneEvent {
     incomplete: bool,
     /// Every model that contributed text to this single reply, in order.
     models_used: Vec<String>,
+    /// A paid model that could have finished this, and was not used because
+    /// nobody had said it may. Empty when there is none.
+    offer: String,
     /// The full accumulated text, so a later model can resume from it exactly.
     full_text: String,
     /// The plan a reasoning model produced before the build, when the
@@ -529,6 +554,15 @@ fn turn_files(pid: &str) -> Vec<(String, String)> {
     let mut files = context_files(pid);
     staging::overlay_pending(pid, &mut files);
     files
+}
+
+/// Files that do not fit together: see `wiring`. Engines have their own build,
+/// which reports its own errors.
+fn wiring_issues(pid: &str, kind: &str, files: &[(String, String)]) -> Vec<verify::Issue> {
+    if ["godot", "unity", "unreal", "vork"].contains(&kind) {
+        return Vec::new();
+    }
+    wiring::check(files, |p| project::read_live(pid, p).ok())
 }
 
 /// Answer `<vibe:read>` from the same view the turn's context came from.
@@ -791,6 +825,7 @@ fn build_turn(
             if !engines::is_engine_kind(&proj.kind) {
                 p.push_str(agent::PLAYTEST_NOTE);
             }
+            p.push_str(&starters::prompt_block(|f| project::live_dir(pid).join(f).is_file()));
             p
         }
     };
@@ -1028,6 +1063,7 @@ async fn chat_send(
                     finish_reason: "cli".into(),
                     incomplete: false,
                     models_used: vec![format!("cli/{bridge}")],
+                    offer: String::new(),
                     full_text: String::new(),
                     plan: String::new(),
                     plan_cost: 0.0,
@@ -1045,9 +1081,9 @@ async fn chat_send(
     // A spend ceiling the user set is enforced before the request goes out, not
     // after the money is gone. Zero means no ceiling, which is the default.
     over_budget(&req.model, &req.route)?;
-    let (verify_output, saved_mode, local_handoff) = match s.settings.lock() {
-        Ok(g) => (g.verify_output, g.apply_mode.clone(), g.local_handoff),
-        Err(_) => (true, "live".to_string(), false),
+    let (verify_output, saved_mode, local_handoff, handoff_mode, handoff_model) = match s.settings.lock() {
+        Ok(g) => (g.verify_output, g.apply_mode.clone(), g.local_handoff, g.handoff.clone(), g.handoff_model.clone()),
+        Err(_) => (true, "live".to_string(), false, "auto".to_string(), String::new()),
     };
     // The request may override the saved default for a single turn, but work
     // always lands where the user can see it. See `effective_mode`.
@@ -1116,6 +1152,7 @@ async fn chat_send(
     let live_mode = apply_mode == "live" && auto_apply;
     let mode_for_task = apply_mode.clone();
     let ask_text = focus.clone();
+    let project_kind = proj.kind.clone();
     let started_at = project::now();
     let model_id = req.model.clone();
 
@@ -1134,7 +1171,23 @@ async fn chat_send(
     if providers::is_local(&req.route) && !local_handoff {
         // Someone running a model on their own machine has not agreed to send
         // the project elsewhere because it stumbled.
-        handoff_chain.retain(|m| m.starts_with("local/"));
+        // Any server on this machine counts, including one they added themselves.
+        handoff_chain.retain(|m| {
+            m.starts_with("local/") || providers::is_local(&catalog::route_for(m, catalog::lookup_cached(m).as_ref()))
+        });
+    }
+    // Moving to a model that costs money is the user's decision, made once in
+    // "If it runs out" or by picking the model. Without it those models are
+    // offered, never used. Leaving this Mac is a separate question, settled above.
+    let paid_ok = handoff_mode == "paid";
+    let (handoff_chain, mut withheld): (Vec<String>, Vec<String>) = handoff_chain.into_iter().partition(|m| {
+        let card = catalog::lookup_cached(m);
+        catalog::costs_nothing(m, card.as_ref())
+            || ((paid_ok || *m == handoff_model) && over_budget(m, &catalog::route_for(m, card.as_ref())).is_ok())
+    });
+    if paid_ok {
+        // Only a spending limit can have held these back, and a button would not lift it.
+        withheld.clear();
     }
     let resume_from = req.resume_from.clone();
     // Room for tool results in one round: a quarter of what the model's window
@@ -1164,6 +1217,8 @@ async fn chat_send(
 
         let mut models_used: Vec<String> = vec![model_id.clone()];
         let mut chain = handoff_chain.into_iter();
+        let mut withheld = withheld.into_iter();
+        let mut offer = String::new();
         let mut opts = opts;
         let mut key = key;
         // The plan produced by phase 0, and what it cost, reported separately
@@ -1251,6 +1306,14 @@ async fn chat_send(
         let mut staged: Option<staging::ChangeSet> = None;
         let mut issues_left: Vec<verify::Issue> = Vec::new();
         let mut memory_note: Option<String> = None;
+        // How the files fitted together before this turn, so that only what it
+        // broke is put to the model.
+        let wired_before = if want_verify {
+            wiring_issues(&pid, &project_kind, &turn_files(&pid))
+        } else {
+            Vec::new()
+        };
+        let broken_wiring = || wiring::new_since(&wired_before, wiring_issues(&pid, &project_kind, &turn_files(&pid)));
 
         // Each pass streams a reply; if the model was cut off we append a
         // continuation turn and go again, so a long file always completes.
@@ -1279,12 +1342,12 @@ async fn chat_send(
             let res = providers::stream_chat_resilient(
                 &http, &key, &turn, &opts, cancel.clone(), |c| match c {
                     Chunk::Text(t) => {
-                        // A closing tag in this chunk means a file block just
-                        // completed, which is the only moment live apply can
-                        // safely act. Checking the chunk avoids re-parsing the
+                        // A tag that closed just now means a file block is
+                        // complete, which is the only moment live apply can
+                        // safely act. Checking the tail avoids re-parsing the
                         // whole accumulated reply on every token.
-                        let closed = t.contains("</vibe:");
                         full.push_str(&t);
+                        let closed = agent::closed_block(&full, t.len());
                         deltas.send("text", t);
 
                         // Crash safety: the reply exists on disk from here on,
@@ -1358,6 +1421,7 @@ async fn chat_send(
                             models_used.push(next);
                             continue;
                         }
+                        offer = next_usable(&mut withheld).map(|(m, _)| m).unwrap_or_default();
                         fatal = Some(format!("{} {why}. Reword it, or try another model.", opts.model));
                         break;
                     }
@@ -1381,6 +1445,7 @@ async fn chat_send(
                             continuations = 0;
                             continue;
                         }
+                        offer = next_usable(&mut withheld).map(|(m, _)| m).unwrap_or_default();
                         fatal = Some(format!(
                             "The reply is still unfinished after {continuations} continuations \
                              and no handoff model was available. Pick a model with a larger \
@@ -1526,9 +1591,10 @@ async fn chat_send(
 
                     // ---- verify what landed, and let it fix itself once ----
                     if want_verify && !repaired && !cancel.load(Ordering::Relaxed) {
-                        let issues = verify::check_written(&applied.written, |p| {
+                        let mut issues = verify::check_written(&applied.written, |p| {
                             project::read_file(&pid, p).ok()
                         });
+                        issues.extend(broken_wiring());
                         if let Some(fix) = verify::repair_prompt(&issues, &applied.errors) {
                             repaired = true;
                             deltas.send("status", format!(
@@ -1558,6 +1624,7 @@ async fn chat_send(
                         issues_left = verify::check_written(&applied.written, |p| {
                             project::read_file(&pid, p).ok()
                         });
+                        issues_left.extend(broken_wiring());
                     }
                     break;
                 }
@@ -1574,6 +1641,7 @@ async fn chat_send(
                             continuations = 0;
                             continue;
                         }
+                        offer = next_usable(&mut withheld).map(|(m, _)| m).unwrap_or_default();
                     }
                     fatal = Some(e.to_string());
                     break;
@@ -1650,6 +1718,7 @@ async fn chat_send(
                 finish_reason: finish,
                 incomplete,
                 models_used,
+                offer,
                 full_text: full,
                 plan: plan_out,
                 plan_cost,
@@ -1961,7 +2030,8 @@ fn doctor_report(id: String, errors: Vec<fixer::RuntimeError>, blank: bool) -> D
     let files = context_files(&id);
     let mut groups = fixer::group(&errors);
     fixer::resolve(&mut groups, &files);
-    let prompt = fixer::fix_prompt(&groups, blank, &files);
+    let kind = project::load(&id).map(|p| p.kind).unwrap_or_default();
+    let prompt = fixer::fix_prompt(&groups, blank, &files, &wiring_issues(&id, &kind, &files));
     DoctorReport { groups, prompt }
 }
 
@@ -2497,6 +2567,19 @@ fn audit_run(id: String) -> AuditReport {
             groups.push(AuditGroup { id: id.into(), title: title.into(), issues });
         }
     };
+
+    // Files that do not fit together stop the app from starting at all.
+    let kind = project::load(&id).map(|p| p.kind).unwrap_or_default();
+    add("wiring", "Files that fit together", wiring_issues(&id, &kind, &files)
+        .into_iter()
+        .map(|i| AuditIssue {
+            path: i.path,
+            line: i.line,
+            severity: "blocker".into(),
+            message: i.message,
+            fix: "Nothing that depends on it works until this is fixed.".into(),
+        })
+        .collect());
 
     // Accessibility — only HTML has a document to check.
     let mut a11y_issues = Vec::new();
@@ -3539,7 +3622,10 @@ fn suggest_book(id: String) -> SuggestBook {
     if b.pages.is_empty() {
         // A project that already has files gets improvements, not pitches for
         // a different app. This is the imported-app case.
-        let page = if context_files(&id).is_empty() {
+        // A kit's example is not the user's app yet, so it still gets ideas.
+        let only_a_kit = project::live_dir(&id).join("vibe-kit").is_dir()
+            && project::load_chat(&id).as_array().is_none_or(|c| c.is_empty());
+        let page = if only_a_kit || context_files(&id).is_empty() {
             let kind = project::load(&id).map(|p| p.kind).unwrap_or_else(|_| "mobile".into());
             suggest::starter_page(&kind)
         } else {
@@ -4192,7 +4278,7 @@ pub fn run() {
             keys_status, key_set, key_delete, key_test,
             models_list, devices_list, handoff_chain,
             stack_layers, stack_layer, stack_sanitize, stack_preset, stack_tools, stack_describe,
-            projects_list, project_create, project_get, project_save, project_delete,
+            projects_list, project_create, starters_list, starter_add, project_get, project_save, project_delete,
             project_import, project_export_zip, project_dir,
             files_list, file_read, file_write, file_delete, file_rename,
             snapshot_create, snapshot_list, snapshot_restore, snapshot_diff,

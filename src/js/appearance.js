@@ -129,7 +129,7 @@ reg({
             swatch,
             el('div', { class: 'grow', style: { minWidth: 0 } },
               el('div', { style: { fontSize: '12px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, text: label }),
-              el('div', { class: 'muted', style: { fontSize: '10px', fontFamily: 'var(--mono)' }, text: current })),
+              el('div', { class: 'muted', style: { fontSize: '11px', fontFamily: 'var(--mono)' }, text: current })),
             overridden ? el('button', {
               class: 'icon-btn', style: { width: '22px', height: '22px' }, title: 'Revert to the preset value', text: '↺',
               onclick: async () => {
@@ -276,7 +276,7 @@ reg({
           el('span', { style: { display: 'grid', placeItems: 'center', width: '20px', color: 'var(--ink-2)' }, html: p.icon }),
           el('span', { class: 'grow', style: { fontSize: '12.5px' }, text: p.label }),
           p.id === 'appearance'
-            ? el('span', { class: 'muted', style: { fontSize: '10.5px' }, text: 'always shown' })
+            ? el('span', { class: 'muted', style: { fontSize: '11px' }, text: 'always shown' })
             : toggle(!isHidden, async v => {
                 const next = config();
                 const h = new Set(next.rail.hidden);
