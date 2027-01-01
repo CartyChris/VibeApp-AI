@@ -1,41 +1,20 @@
 # Test build of the Mac download. It publishes nothing: the DMG stays on this run's page as an artifact.
-name: Mac download build
+name: Mac download test
 on:
   push:
     branches: ['build/mac-1.6.0']
 concurrency: { group: mac, cancel-in-progress: true }
 permissions:
   contents: read
-env:
-  SOURCE: 86df9fd2d2aea59e71530a27e8812faa9a9220ad   # main
+  actions: read
 jobs:
-  build:
-    runs-on: xcode-27
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-        with: { ref: '${{ env.SOURCE }}' }
-      - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - uses: dtolnay/rust-toolchain@stable
-      - run: git log -1 --format='source %H %s'; xcodebuild -version; uname -m
-      - run: python3 tools/check.py
-      - run: npm ci
-      - run: npx tauri build --bundles app
-      - run: |
-          mkdir -p out && ./tools/package_dmg.sh "$PWD/out"
-          mv "out/VibeApp AI 1.6.0.dmg" out/VibeApp-AI-1.6.0.dmg
-          cd out && shasum -a 256 *.dmg | tee SHA256SUMS.txt && ls -l
-      - uses: actions/upload-artifact@v4
-        with: { name: VibeApp-AI-1.6.0-mac, path: out, compression-level: 0, if-no-files-found: error }
   test:
-    needs: build
     strategy: { fail-fast: false, matrix: { os: [xcode-27, macos-26, macos-15] } }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/download-artifact@v4
-        with: { name: VibeApp-AI-1.6.0-mac, path: new }
+        with: { name: VibeApp-AI-1.6.0-mac, path: new, run-id: 53213595395, github-token: '${{ github.token }}' }   # the build this branch made at 45e2f23
       - name: Check the disk image and compare it with 1.5.0
         run: |
           set -euo pipefail
@@ -45,7 +24,7 @@ jobs:
           mkdir mo mn; hdiutil attach -quiet -nobrowse -readonly -mountpoint mo old.dmg; hdiutil attach -quiet -nobrowse -readonly -mountpoint mn new/*.dmg
           for m in mo mn; do (cd $m && find . -not -path './.*' | sort) > $m.txt; A="$m/VibeApp AI.app"
             echo "@@ $m $(defaults read "$PWD/$A/Contents/Info.plist" CFBundleShortVersionString) min $(defaults read "$PWD/$A/Contents/Info.plist" LSMinimumSystemVersion) $(lipo -archs "$A/Contents/MacOS/vibeapp-ai")"
-            codesign --verify --deep --strict "$A" && echo "@@ $m signature ok"; codesign -dv "$A" 2>&1 | grep -E "Signature|Identifier"; otool -l "$A/Contents/MacOS/vibeapp-ai" | grep -A4 LC_BUILD_VERSION; otool -L "$A/Contents/MacOS/vibeapp-ai" | sort > $m.libs; done
+            codesign --verify --deep --strict "$A" && echo "@@ $m signature ok"; codesign -dv "$A" 2>&1 | grep -E "Signature|Identifier"; otool -l "$A/Contents/MacOS/vibeapp-ai" | grep -A4 LC_BUILD_VERSION; otool -L "$A/Contents/MacOS/vibeapp-ai" | tail -n +2 | sort > $m.libs; done
           diff mo.txt mn.txt && echo "@@ same files"; diff <(awk '{print $1}' mo.libs) <(awk '{print $1}' mn.libs) && echo "@@ same libraries"
       - name: Install from the image, open it and look
         run: |
